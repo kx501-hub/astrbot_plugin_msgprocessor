@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from astrbot.api import logger as ab_logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import Image, Plain
+from astrbot.api.message_components import At, Image, Plain
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.message import TextPart
 from astrbot.core.exceptions import EmptyModelOutputError
+from astrbot.core.platform.message_session import MessageSession
+from astrbot.core.platform.message_type import MessageType
 
 from .core.config import build_config, parse_delay_policy
 from .core.engine import process_message_async
@@ -73,6 +77,32 @@ def _plain(comp: Any, text: str) -> Any:
         return Plain(text)
 
 
+def _text_components(
+    comp: Any,
+    text: str,
+    targets: dict[str, str | None],
+    pattern: re.Pattern[str],
+) -> list[Any]:
+    """将唯一匹配群成员昵称或群名片的文本转换为 At 组件。"""
+    components: list[Any] = []
+    cursor = 0
+    for match in pattern.finditer(text):
+        name = match.group(1)
+        target = targets[name]
+        if target is None:
+            # 重名也参与完整名称匹配，避免退而匹配更短的名称。
+            continue
+        if match.start() > cursor:
+            components.append(_plain(comp, text[cursor : match.start()]))
+        components.append(At(qq=target, name=name))
+        cursor = match.end()
+    if not components:
+        return [comp]
+    if cursor < len(text):
+        components.append(_plain(comp, text[cursor:]))
+    return components
+
+
 def _image_from_base64(b64: str) -> Any:
     try:
         return Image.fromBase64(b64)
@@ -107,7 +137,7 @@ def _patch_send(star: Any) -> None:
             umo = session if isinstance(session, str) else str(session)
             doc = ref._rules_doc()
             meta = ref._llm_meta(None, proactive_umo=umo)
-            first, rest, dropped = await ref._split_chain(chain, doc, meta)
+            first, rest, dropped = await ref._split_chain(chain, doc, meta, session=session)
             if dropped:
                 return True
             chain[:] = first
@@ -200,13 +230,107 @@ class MsgProcessorStar(Star):
         ab_logger.info("MsgProcessor stopped")
         _unpatch_send()
 
+    async def _mention_targets(
+        self,
+        *,
+        event: AstrMessageEvent | None,
+        session: str | MessageSession | None,
+    ) -> dict[str, str | None]:
+        """查询目标 QQ 群的昵称、群名片与 ID；重名标为不可转换。"""
+        try:
+            routing: dict[str, Any] = {}
+            if event is not None:
+                if event.get_platform_name() != "aiocqhttp" or not event.get_group_id():
+                    return {}
+                group_id = event.get_group_id()
+                bot = event.bot
+                if event.get_self_id():
+                    routing["self_id"] = event.get_self_id()
+            else:
+                if session is None:
+                    return {}
+                target = MessageSession.from_str(session) if isinstance(session, str) else session
+                if target.message_type != MessageType.GROUP_MESSAGE:
+                    return {}
+                platform = self.context.get_platform_inst(target.platform_id)
+                if platform is None or platform.meta().name != "aiocqhttp":
+                    return {}
+                bot = platform.get_client()
+                # 与 OneBot 适配器主动发送时的独立会话群号解析保持一致。
+                group_id = target.session_id.split("_")[-1]
+            members = await asyncio.wait_for(
+                bot.call_action("get_group_member_list", group_id=int(group_id), **routing),
+                timeout=10,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # 平台 API 的异常类型由适配器决定；查询失败时继续发送原文。
+            ab_logger.warning("MsgProcessor: 查询提及目标失败，保留原文：%s", exc)
+            return {}
+
+        if not isinstance(members, list):
+            return {}
+        names: dict[str, set[str]] = {}
+        for member in members:
+            if not isinstance(member, dict) or member.get("user_id") is None:
+                continue
+            user_id = str(member["user_id"])
+            if not user_id.isdigit():
+                continue
+            for key in ("nickname", "card"):
+                name = member.get(key)
+                if isinstance(name, str) and name.strip():
+                    names.setdefault(name, set()).add(user_id)
+        return {
+            name: next(iter(ids)) if len(ids) == 1 else None
+            for name, ids in names.items()
+        }
+
     async def _split_chain(
         self,
         chain: list[Any],
         doc: dict[str, Any],
         meta: dict[str, Any],
+        *,
+        event: AstrMessageEvent | None = None,
+        session: str | MessageSession | None = None,
     ) -> tuple[list[Any], list[list[Any]], bool]:
         batches: list[list[Any]] = [[]]
+        targets: dict[str, str | None] | None = None
+        mention_pattern: re.Pattern[str] | None = None
+        mentions: dict[str, At] = {}
+        token_prefix = f"\ue000{uuid4().hex}:"
+
+        async def convert_mentions(text: str) -> str:
+            """只在流水线实际执行提及模块时查询，并复用本条消息链的查询结果。"""
+            nonlocal targets, mention_pattern
+            if "@" not in text:
+                return text
+            if targets is None:
+                targets = await self._mention_targets(event=event, session=session)
+                if targets:
+                    names = "|".join(
+                        re.escape(name) for name in sorted(targets, key=len, reverse=True)
+                    )
+                    # 完整名称后必须是结束、空白或标点，避免误匹配昵称前缀。
+                    mention_pattern = re.compile(
+                        r"(?<![A-Za-z0-9_@])@(" + names
+                        + r")(?=$|[\s，。！？、；：,.!?;:（）()\[\]{}<>“”‘’\"'@])"
+                    )
+            if mention_pattern is None:
+                return text
+            pieces: list[str] = []
+            for item in _text_components(Plain(text), text, targets, mention_pattern):
+                if isinstance(item, At):
+                    token = f"{token_prefix}{len(mentions)}\ue001"
+                    mentions[token] = item
+                    pieces.append(token)
+                else:
+                    pieces.append(item.text)
+            return "".join(pieces)
+
+        processing_meta = {**meta, "mention": convert_mentions}
 
         for comp in chain:
             text = getattr(comp, "text", None)
@@ -214,7 +338,7 @@ class MsgProcessorStar(Star):
                 batches[-1].append(comp)
                 continue
 
-            result = await process_message_async(doc, text, meta=meta)
+            result = await process_message_async(doc, text, meta=processing_meta)
             if result.dropped or not result.segments:
                 continue
 
@@ -222,13 +346,13 @@ class MsgProcessorStar(Star):
             if len(segs) > 1:
                 for idx, seg in enumerate(segs):
                     if seg.type == "image_base64":
-                        new_comp = _image_from_base64(seg.text)
+                        new_comps = [_image_from_base64(seg.text)]
                     else:
-                        new_comp = _plain(comp, seg.text)
+                        new_comps = [_plain(comp, seg.text)]
                     if idx == 0:
-                        batches[-1].append(new_comp)
+                        batches[-1].extend(new_comps)
                     else:
-                        batches.append([new_comp])
+                        batches.append(new_comps)
                 continue
 
             seg = segs[0]
@@ -243,6 +367,28 @@ class MsgProcessorStar(Star):
                 except Exception:
                     comp = _plain(comp, out)
             batches[-1].append(comp)
+
+        # 只还原当前消息链中由提及模块生成的组件标记。
+        if mentions:
+            token_pattern = re.compile("|".join(re.escape(token) for token in mentions))
+            for batch in batches:
+                converted: list[Any] = []
+                for comp in batch:
+                    if not isinstance(comp, Plain):
+                        converted.append(comp)
+                        continue
+                    cursor = 0
+                    for match in token_pattern.finditer(comp.text):
+                        if match.start() > cursor:
+                            converted.append(_plain(comp, comp.text[cursor:match.start()]))
+                        mention = mentions[match.group(0)]
+                        converted.append(At(qq=mention.qq, name=mention.name))
+                        cursor = match.end()
+                    if cursor == 0:
+                        converted.append(comp)
+                    elif cursor < len(comp.text):
+                        converted.append(_plain(comp, comp.text[cursor:]))
+                batch[:] = converted
 
         if not batches:
             return [], [], True
@@ -412,7 +558,7 @@ class MsgProcessorStar(Star):
 
             doc = self._rules_doc()
             meta = self._llm_meta(event)
-            first, rest, dropped = await self._split_chain(chain, doc, meta)
+            first, rest, dropped = await self._split_chain(chain, doc, meta, event=event)
             if dropped:
                 chain.clear()
                 return

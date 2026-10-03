@@ -764,6 +764,15 @@ function ModuleConfigFields({
           </label>
         </div>
       );
+    case "mention":
+      return (
+        <p className="muted pipeline-config-hint">
+          将当前处理范围内的 @昵称 或 @群名片 转为 QQ 提及。仅支持 QQ / OneBot，
+          重名或查询失败时保留原文；名称后需有空格、标点或位于范围末尾。
+          请放在文本改写步骤之后。实际发送时查询目标群成员，页面预览保持原文。
+          无额外配置，移除模块或禁用所在规则即可关闭。
+        </p>
+      );
     case "marker":
       return <MarkerModuleFields c={c} set={set} />;
     case "guard":

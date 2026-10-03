@@ -119,6 +119,10 @@ async def _apply_one_module_step_async(
     scfg = st.get("config") if isinstance(st.get("config"), dict) else {}
     if mid in _LLM_STEP_IDS:
         return ModuleResult(await on_llm_step(mid, text, scfg, pctx, hit))
+    if mid == "mention":
+        # 页面预览没有平台查询回调，保持原文；发送阶段由入口注入。
+        convert = pctx.extra.get("mention")
+        return ModuleResult(await convert(text) if callable(convert) else text)
     if mid == "render_image":
         out = await render_image_http(text, scfg)
         if out:

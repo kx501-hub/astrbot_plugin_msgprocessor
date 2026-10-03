@@ -251,6 +251,7 @@ export const MODULE_OPTIONS: ModuleOption[] = [
   { value: "translate_llm", label: UI.moduleTranslateLlm, group: "general" },
   { value: "review_llm", label: UI.moduleReviewLlm, group: "general" },
   { value: "render_image", label: UI.moduleRenderImage, group: "general" },
+  { value: "mention", label: "提及转换", group: "general" },
   { value: "prepend", label: UI.modulePrepend, group: "general" },
   { value: "append", label: UI.moduleAppend, group: "general" },
   { value: "guard", label: UI.moduleGuard, group: "general" },
