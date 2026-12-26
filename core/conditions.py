@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""条件运算：guard 模块使用的运算型判断（matcher 无法表达的谓词）。"""
+"""Composable predicates and numeric, date and regular expression guards."""
 from __future__ import annotations
 
 import re
@@ -37,18 +37,17 @@ _COMPARATORS: dict[str, Callable[[float, float], bool]] = {
 }
 
 
-def _parse_regex_flags(raw: Any) -> int:
-    if isinstance(raw, str):
-        names = [s.strip() for s in raw.split(",") if s.strip()]
-    elif isinstance(raw, list):
-        names = [str(s).strip() for s in raw if str(s).strip()]
-    else:
-        names = []
+def regex_flags(raw: Any) -> int:
+    """Accept only flags that make sense for text matching."""
+    names = raw.split(",") if isinstance(raw, str) else raw or []
     bits = 0
     for name in names:
-        key = name.upper().replace("RE.", "")
-        if hasattr(re, key):
-            bits |= int(getattr(re, key))
+        key = str(name).strip().upper().removeprefix("RE.")
+        if key in {"A", "ASCII", "I", "IGNORECASE", "M", "MULTILINE", "S", "DOTALL",
+                   "U", "UNICODE", "X", "VERBOSE"}:
+            bits |= int(re.RegexFlag[key])
+        elif key:
+            raise ValueError(f"不支持的正则选项 {name}")
     return bits
 
 
@@ -85,12 +84,12 @@ def _parse_date_from_text(text: str, cfg: dict[str, Any]) -> datetime | None:
     regex = cfg.get("regex") or cfg.get("date_regex")
     if isinstance(regex, str) and regex.strip():
         try:
-            m = re.search(regex, text, flags=_parse_regex_flags(cfg.get("regex_flags")))
+            m = re.search(regex, text, flags=regex_flags(cfg.get("regex_flags")))
         except re.error:
             m = None
         if not m:
             return None
-        raw = m.group(1) if m.lastindex else m.group(0)
+        raw = (m.group(1) or '') if m.lastindex else m.group(0)
         return _parse_datetime_literal(raw, cfg)
 
     for fmt, pat in _DEFAULT_DATE_PATTERNS:
@@ -115,12 +114,12 @@ def _extract_number(text: str, cfg: dict[str, Any]) -> float | None:
     regex = cfg.get("regex")
     if isinstance(regex, str) and regex.strip():
         try:
-            m = re.search(regex, text, flags=_parse_regex_flags(cfg.get("regex_flags")))
+            m = re.search(regex, text, flags=regex_flags(cfg.get("regex_flags")))
         except re.error:
             m = None
         if not m:
             return None
-        raw = m.group(1) if m.lastindex else m.group(0)
+        raw = (m.group(1) or '') if m.lastindex else m.group(0)
         try:
             return float(raw.strip())
         except ValueError:
@@ -172,7 +171,7 @@ def _eval_regex_op(op: str, text: str, cfg: dict[str, Any]) -> bool:
     pattern = _regex_pattern(cfg)
     if pattern is None:
         return False
-    flags = _parse_regex_flags(cfg.get("regex_flags"))
+    flags = regex_flags(cfg.get("regex_flags"))
     try:
         if op == "regex_match":
             matched = re.fullmatch(pattern, text, flags=flags) is not None
@@ -234,3 +233,82 @@ def eval_condition(text: str, cfg: dict[str, Any]) -> bool:
             return fn(float(_text_length(source, cfg)), threshold)
 
     return False
+
+
+FIELD_NAMES = {
+    "text": "当前文本", "original": "原始文本", "length": "当前字数", "number": "文本中的数字",
+    "prompt": "用户消息", "system_prompt": "系统提示词", "incoming": "收到的消息",
+    "chat": "会话类型", "source": "消息来源", "user_id": "用户 ID", "user_nickname": "用户昵称",
+    "group_id": "群 ID", "session_id": "会话 ID", "umo": "会话标识", "self_id": "机器人 ID",
+    "platform": "平台", "platform_id": "平台实例", "date": "日期", "time": "时间", "weekday": "星期",
+}
+TEXT_OPERATORS = {
+    "equals", "contains", "startswith", "endswith", "regex", "one_of", "contains_any", "empty",
+}
+NUMERIC_OPERATORS = set(_COMPARATORS)
+
+
+def _compare(node: dict[str, Any], text: str, values: dict[str, str]) -> bool:
+    field, op = node["field"], node["op"]
+    if field in {"length", "number"}:
+        return eval_condition(text, {**node, "op": f"{field}_{op}"})
+    actual = text if field == "text" else values.get(field, "")
+    expected = node.get("value", "")
+    if op == "empty":
+        return not actual.strip()
+    if op == "between":
+        start, end = expected
+        current = actual[:5] if field == "time" else actual
+        if field == "time" and start > end:
+            return current >= start or current <= end
+        return start <= current <= end
+    if op == "regex":
+        flags = regex_flags(node.get("regex_flags"))
+        if node.get("ignore_case"):
+            flags |= re.IGNORECASE
+        return re.search(expected, actual, flags=flags) is not None
+    if field == "time":
+        actual = actual[:5]
+    if node.get("ignore_case"):
+        actual = actual.casefold()
+        expected = (
+            [item.casefold() for item in expected] if isinstance(expected, list)
+            else expected.casefold()
+        )
+    if op == "one_of":
+        return actual in expected
+    if op == "contains_any":
+        return any(item in actual for item in expected)
+    if op == "contains":
+        return expected in actual
+    if op == "startswith":
+        return actual.startswith(expected)
+    if op == "endswith":
+        return actual.endswith(expected)
+    return actual == expected
+
+
+def evaluate(
+    node: dict[str, Any] | None, text: str, values: dict[str, str]
+) -> tuple[bool, str]:
+    """Return a match and the first useful explanation without disclosing values."""
+    if not node:
+        return True, ""
+    if "items" in node:
+        every = node.get("mode", "all") == "all"
+        passed = every
+        reason = ""
+        for index, item in enumerate(node["items"], 1):
+            matched, detail = evaluate(item, text, values)
+            if matched != every:
+                passed = matched
+                reason = "" if passed else f"条件 {index} · {detail}"
+                break
+        if not passed and not every:
+            reason = "没有满足任一条件"
+    else:
+        passed = _compare(node, text, values)
+        reason = f"{FIELD_NAMES[node['field']]}不符合条件"
+    if node.get("negate"):
+        return not passed, "命中了排除条件" if passed else ""
+    return passed, "" if passed else reason

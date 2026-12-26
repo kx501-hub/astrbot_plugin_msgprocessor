@@ -1,26 +1,20 @@
-"""Evaluate LLM request injection without depending on AstrBot."""
+"""Apply composable LLM request rules without depending on AstrBot."""
 
 from __future__ import annotations
 
-import html
 import json
-import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .conditions import evaluate
+from .context import MessageContext, explain, render_template, selected_rules
+from .models import ProcessEffect, ProcessingContext
+from .modules import BUILTIN_MODULES, TEXT_MODULES
+from .rules import SCHEMA_VERSION, injection_conditions, validate_rules
 
-@dataclass
-class InjectionContext:
-    user_id: str = ""
-    user_nickname: str = ""
-    group_id: str = ""
-    umo: str = ""
-    session_id: str = ""
-    self_id: str = ""
-    timezone: str = "Asia/Shanghai"
-    conversation_id: str = ""
+InjectionContext = MessageContext
+validate_request_rules = validate_rules
 
 
 @dataclass
@@ -31,72 +25,33 @@ class InjectionResult:
     blocks: list[dict[str, Any]] = field(default_factory=list)
     daily_dates: dict[str, str] = field(default_factory=dict)
     date: str = ""
+    effects: list[ProcessEffect] = field(default_factory=list)
 
 
-POSITIONS = {
-    "system_start", "system_end", "message_start", "message_end", "message_replace"
-}
-
-
-def validate_request_rules(doc: dict[str, Any]) -> None:
-    """Reject ambiguous stages and invalid injection configurations.
-
-    Args:
-        doc: A message processor rules document.
-
-    Raises:
-        ValueError: A rule mixes stages or contains invalid injection settings.
-        TypeError: A rule or configuration has an invalid value type.
-    """
-    ids: set[str] = set()
-    for rule in doc.get("rules", []):
-        if not isinstance(rule, dict):
-            raise TypeError("Each rule must be an object")
-        rid = str(rule.get("id", "")).strip()
-        if not rid or rid in ids:
-            raise ValueError("Rule IDs must be nonempty and unique")
-        ids.add(rid)
-        target = rule.get("target", "outbound")
-        if target not in {"outbound", "llm_request"}:
-            raise ValueError(f"Unknown rule target: {target}")
-        labels: set[str] = set()
-        for index, step in enumerate(rule.get("pipeline", [])):
-            if not isinstance(step, dict):
-                raise TypeError("Each pipeline step must be an object")
-            if target == "outbound":
-                if step.get("id") == "inject":
-                    raise ValueError("Injection requires the LLM request category")
-                continue
-            if step.get("id") != "inject":
-                raise ValueError("LLM request rules currently support only injection")
-            label = str(step.get("label") or f"s{index + 1}")
-            if label in labels:
-                raise ValueError("Injection step labels must be unique within a rule")
-            labels.add(label)
-            cfg = step.get("config", {})
-            if not isinstance(cfg, dict):
-                raise TypeError("Injection configuration must be an object")
-            if cfg.get("position") not in POSITIONS:
-                raise ValueError("Invalid injection position")
-            if cfg.get("schedule", "always") not in {"always", "daily"}:
-                raise ValueError("Invalid injection schedule")
-            if not isinstance(cfg.get("template", ""), str):
-                raise TypeError("Injection template must be a string")
-            if cfg.get("ephemeral") and cfg.get("position") != "message_end":
-                raise ValueError("Temporary injection requires message_end")
-            when = cfg.get("when", {})
-            if not isinstance(when, dict):
-                raise TypeError("Injection conditions must be an object")
-            if when.get("chat", "any") not in {"any", "private", "group"}:
-                raise ValueError("Invalid chat condition")
-            for key in ("user_ids", "group_ids"):
-                if key in when and not isinstance(when[key], list):
-                    raise ValueError(f"{key} must be a list")
-            if when.get("message_regex"):
-                try:
-                    re.compile(str(when["message_regex"]))
-                except re.error as exc:
-                    raise ValueError(f"Invalid injection regex: {exc}") from exc
+def _inject(
+    result: InjectionResult, cfg: dict[str, Any], values: dict[str, str]
+) -> tuple[str, str]:
+    position = cfg["position"]
+    text = render_template(cfg["template"], values, result.prompt).strip()
+    if not text:
+        return "", "模板展开后没有内容"
+    if position == "message_replace":
+        if not result.prompt.strip():
+            return "", "原消息为空，跳过包装"
+        if result.prompt.startswith("<msg ") and "</msg>" in result.prompt:
+            return "", "消息已有 <msg> 包装"
+        if result.prompt == text:
+            return "", "替换后内容相同"
+        result.prompt = text
+    elif position == "message_start":
+        result.prompt = text + ("\n\n" + result.prompt if result.prompt else "")
+    elif position == "system_start":
+        result.system_prompt = text + ("\n" + result.system_prompt if result.system_prompt else "")
+    elif position == "system_end":
+        result.system_prompt += ("\n" if result.system_prompt else "") + text
+    else:
+        result.parts.append({"text": text, "ephemeral": bool(cfg.get("ephemeral"))})
+    return text, ""
 
 
 def process_request(
@@ -108,118 +63,121 @@ def process_request(
     daily_dates: dict[str, str] | None = None,
     rule_ids: list[str] | None = None,
     now: datetime | None = None,
+    trace: bool = False,
 ) -> InjectionResult:
-    """Apply request rules and return state without persisting or mutating inputs.
+    """Transform the request without persisting or mutating the inputs.
 
     Args:
-        doc: Rules sharing the message processor document.
-        prompt: Current user prompt.
-        system_prompt: Current system instructions.
-        context: Sender, session and timezone variables.
-        daily_dates: Previously applied dates keyed by session, rule and step.
-        rule_ids: Optional rules to preview, including disabled rules.
-        now: Optional clock override for deterministic testing.
+        doc: Shared rules document.
+        prompt: User message about to be sent to the model.
+        system_prompt: Current model instructions.
+        context: Session, sender and platform details.
+        daily_dates: Applied dates by session, conversation, rule and step.
+        rule_ids: Explicit preview selection, including disabled rules.
+        now: Optional clock override.
+        trace: Include bounded explanations for the editor.
 
     Returns:
-        Updated request fields, actual injection trace and daily state.
+        The request fields, changes and updated daily state.
     """
-    try:
-        tz = ZoneInfo(context.timezone)
-    except (ZoneInfoNotFoundError, ValueError):
-        # Windows may not provide an IANA timezone database.
-        tz = timezone(timedelta(hours=8))
-    current = datetime.now(tz) if now is None else now.astimezone(tz)
     result = InjectionResult(prompt, system_prompt, daily_dates=dict(daily_dates or {}))
-    result.date = current.strftime("%Y-%m-%d")
-    rules = [
-        rule for rule in doc.get("rules", [])
-        if isinstance(rule, dict) and rule.get("target") == "llm_request"
-        and (str(rule.get("id")) in rule_ids if rule_ids else rule.get("enabled", True))
-    ]
-    rules.sort(key=lambda rule: (-int(rule.get("priority", 0)), str(rule.get("id", ""))))
-    # Keep always-before-daily behavior when importing InfoInjection rules.
-    for schedule in ("always", "daily"):
-        for rule in rules:
-            for index, step in enumerate(rule.get("pipeline", [])):
-                if step.get("id") != "inject":
-                    continue
-                cfg = step.get("config", {})
-                if cfg.get("schedule", "always") != schedule:
-                    continue
-                position = cfg.get("position")
-                if position not in POSITIONS:
-                    continue
-                rid = str(rule.get("id", ""))
-                label = str(step.get("label") or f"s{index + 1}")
-                state_key = json.dumps([
-                    context.umo, context.conversation_id or context.session_id,
-                    rid, str(cfg.get("state_id") or label),
-                ])
-                if schedule == "daily" and result.daily_dates.get(state_key) == result.date:
-                    continue
-                when = cfg.get("when", {})
-                chat = when.get("chat", "any")
-                if (chat == "private" and context.group_id) or (chat == "group" and not context.group_id):
-                    continue
-                user_ids = {str(v).strip() for v in when.get("user_ids", []) if str(v).strip()}
-                group_ids = {str(v).strip() for v in when.get("group_ids", []) if str(v).strip()}
-                if user_ids and context.user_id not in user_ids:
-                    continue
-                if group_ids and (not context.group_id or context.group_id not in group_ids):
-                    continue
-                # Conditions inspect the original input; templates see the current prompt.
-                if when.get("message_contains") and str(when["message_contains"]) not in prompt:
-                    continue
-                if when.get("message_regex"):
-                    try:
-                        if not re.search(str(when["message_regex"]), prompt):
-                            continue
-                    except re.error:
+    effects = result.effects if trace else None
+    values = context.variables(prompt, now)
+    result.date = values["date"]
+    rules = selected_rules(doc, "llm_request", rule_ids)
+    legacy_order = doc.get("schema_version", 6) < SCHEMA_VERSION
+    deferred: list[tuple[dict[str, Any], list[tuple[int, dict[str, Any]]]]] = []
+
+    def run_steps(rule: dict[str, Any], steps: list[tuple[int, dict[str, Any]]]) -> bool:
+        rid = rule["id"]
+        for index, step in steps:
+            mid = step["id"]
+            label = step.get("label") or f"s{index}"
+            cfg = step.get("config", {})
+            if not step.get("enabled", True):
+                explain(effects, "skip", rid, "动作已停用", label)
+                continue
+            values.update(prompt=result.prompt, system_prompt=result.system_prompt)
+            target = cfg.get("field", "prompt") if mid in TEXT_MODULES else "prompt"
+            current = values[target]
+            passed, reason = evaluate(step.get("conditions"), current, values)
+            if passed and mid == "inject" and cfg.get("when"):
+                passed, reason = evaluate(injection_conditions(cfg["when"]), current, values)
+            if not passed:
+                explain(effects, "skip", rid, reason, label)
+                continue
+            if mid == "halt":
+                explain(effects, "stop", rid, "结束这条规则", label)
+                return True
+            if mid == "inject":
+                daily = cfg.get("schedule") == "daily"
+                if daily:
+                    state_key = json.dumps([
+                        context.umo, context.conversation_id or context.session_id,
+                        rid, str(cfg.get("state_id") or label),
+                    ])
+                    if result.daily_dates.get(state_key) == result.date:
+                        explain(effects, "skip", rid, "本对话今天已注入", label)
                         continue
-                values = {
-                    "date": result.date,
-                    "datetime": current.strftime("%Y-%m-%d %H:%M:%S"),
-                    "time": current.strftime("%H:%M:%S"),
-                    "weekday": ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")[current.weekday()],
-                    "user": html.escape(context.user_nickname or context.user_id, quote=True),
-                    "id": html.escape(context.user_id, quote=True),
-                    "content": html.escape(result.prompt, quote=False),
-                    "user_id": context.user_id,
-                    "user_nickname": context.user_nickname,
-                    "user_message": result.prompt,
-                    "prompt": result.prompt,
-                    "group_id": context.group_id,
-                    "session_id": context.session_id,
-                    "umo": context.umo,
-                    "self_id": context.self_id,
-                }
-                text = re.sub(
-                    r"\{\{\s*([a-zA-Z_][\w]*)\s*\}\}",
-                    lambda match, values=values: values.get(match[1], ""),
-                    str(cfg.get("template", "")),
-                ).strip()
-                if not text:
+                text, reason = _inject(result, cfg, values)
+                if reason:
+                    explain(effects, "skip", rid, reason, label)
                     continue
-                ephemeral = bool(cfg.get("ephemeral", False)) and position == "message_end"
-                if position == "message_replace":
-                    if not result.prompt.strip():
-                        continue
-                    if result.prompt.startswith("<msg ") and "</msg>" in result.prompt:
-                        continue
-                    result.prompt = text
-                elif position == "message_start":
-                    result.prompt = text + ("\n\n" + result.prompt if result.prompt else "")
-                elif position == "system_start":
-                    result.system_prompt = text + ("\n" + result.system_prompt if result.system_prompt else "")
-                elif position == "system_end":
-                    result.system_prompt += ("\n" if result.system_prompt else "") + text
-                else:
-                    result.parts.append({"text": text, "ephemeral": ephemeral})
-                result.blocks.append({
-                    "rule_id": rid, "step": label, "position": position,
-                    "ephemeral": ephemeral, "priority": rule.get("priority", 0),
-                    "text": text, "text_len": len(text),
-                })
-                if schedule == "daily":
+                if daily:
                     result.daily_dates[state_key] = result.date
+                position = cfg["position"]
+                detail = {
+                    "message_replace": "已替换用户消息", "message_start": "已添加到用户消息开头",
+                    "message_end": "已添加附加内容", "system_start": "已添加到系统提示词开头",
+                    "system_end": "已添加到系统提示词末尾",
+                }[position]
+                block = {"text": text, "text_len": len(text), "ephemeral": bool(cfg.get("ephemeral"))}
+            elif mid in TEXT_MODULES:
+                ctx = ProcessingContext(current, rid, {"values": values})
+                text = BUILTIN_MODULES[mid](current, cfg, ctx, None).text
+                if text == current:
+                    explain(effects, "same", rid, "文本无变化", label)
+                    continue
+                setattr(result, target, text)
+                position = target
+                title = "用户消息" if target == "prompt" else "系统提示词"
+                detail = f"{title}从 {len(current)} 字改为 {len(text)} 字"
+                # Do not copy potentially sensitive system prompts into plugin reports.
+                block = {"before_len": len(current), "text_len": len(text)}
+            else:
+                continue
+            result.blocks.append({
+                "rule_id": rid, "step": label, "position": position, "module": mid,
+                "priority": rule.get("priority", 0), **block,
+            })
+            explain(effects, "apply", rid, detail, label)
+        return False
+
+    for rule in rules:
+        rid = rule["id"]
+        values.update(prompt=result.prompt, system_prompt=result.system_prompt)
+        passed, reason = evaluate(rule.get("conditions"), result.prompt, values)
+        limit = int((rule.get("limits") or {}).get("max_message_length", 0))
+        if limit and len(result.prompt) > limit:
+            passed, reason = False, "超过规则字数上限"
+        if not passed:
+            explain(effects, "miss", rid, reason)
+            continue
+        explain(effects, "match", rid, "满足生效条件")
+        now_steps, later = [], []
+        for index, step in enumerate(rule.get("pipeline", []), 1):
+            if (rule.get("defer_daily", legacy_order) and step.get("id") == "inject"
+                    and step.get("config", {}).get("schedule") == "daily"):
+                later.append((index, step))
+            else:
+                now_steps.append((index, step))
+        halted = run_steps(rule, now_steps)
+        if later and not halted:
+            deferred.append((rule, later))
+        if rule.get("stop"):
+            explain(effects, "stop", rid, "停止执行后续规则")
+            break
+    for rule, steps in deferred:
+        explain(effects, "info", rule["id"], "按旧顺序执行每日注入")
+        run_steps(rule, steps)
     return result

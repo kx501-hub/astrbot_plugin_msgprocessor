@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -16,12 +17,13 @@ from astrbot.core.agent.message import TextPart
 from astrbot.core.exceptions import EmptyModelOutputError
 
 from .core.config import build_config
-from .core.injection import InjectionContext, process_request
-from .core.loader import load_rules_from_path
+from .core.injection import process_request
+from .core.loader import RuleStore
+from .core.rules import SCHEMA_VERSION
 from .core.modules import review_llm_fallback, translate_llm_fallback
 from .core.prompts import render_llm_prompt, resolve_step_prompt
 from .core.page import PageAPI
-from .delivery import Delivery
+from .delivery import Delivery, event_context
 
 _ROOT = Path(__file__).resolve().parent
 _SAMPLE_RULES = _ROOT / "sample_rules.json"
@@ -57,41 +59,22 @@ class MsgProcessorStar(Star):
         self._cfg = build_config(
             self._data_dir,
             config,
-            on_error=lambda _e: ab_logger.exception("MsgProcessor: 读取 config.json 失败"),
+            on_error=lambda _e: ab_logger.exception("MsgProcessor: could not load config.json"),
         )
-        self._rules_mtime: float | None = None
-        self._rules_cache: dict[str, Any] | None = None
-        self._page_api = PageAPI(context, self._rules_path)
-        self._delivery = Delivery(context, self._cfg, self._rules_doc, self._llm_meta)
+        self._store = RuleStore(self._rules_path)
+        self._page_api = PageAPI(context, self._store)
+        self._delivery = Delivery(context, self._cfg, self._store.active, self._llm_meta)
 
     def _init_rules(self) -> None:
         if self._rules_path.is_file():
             return
         if _SAMPLE_RULES.is_file():
             shutil.copy2(_SAMPLE_RULES, self._rules_path)
-            ab_logger.info("MsgProcessor: 已从 sample_rules.json 初始化 %s", self._rules_path)
+            ab_logger.info("MsgProcessor: initialized rules from examples in %s", self._rules_path)
         else:
-            stub = {"schema_version": 5, "rules": []}
+            stub = {"schema_version": SCHEMA_VERSION, "rules": []}
             with open(self._rules_path, "w", encoding="utf-8") as f:
                 json.dump(stub, f, ensure_ascii=False, indent=2)
-
-    def _rules_doc(self) -> dict[str, Any]:
-        if not self._rules_path.is_file():
-            return {"schema_version": 5, "rules": []}
-        try:
-            mtime = self._rules_path.stat().st_mtime
-        except OSError:
-            return {"schema_version": 5, "rules": []}
-        if self._rules_cache is not None and self._rules_mtime == mtime:
-            return self._rules_cache
-        try:
-            doc = load_rules_from_path(self._rules_path)
-        except Exception:
-            ab_logger.exception("MsgProcessor: 加载 rules.json 失败")
-            return {"schema_version": 5, "rules": []}
-        self._rules_mtime = mtime
-        self._rules_cache = doc
-        return doc
 
     async def terminate(self) -> None:
         self.context.registered_web_apis[:] = [
@@ -129,13 +112,13 @@ class MsgProcessorStar(Star):
             return out or None
         except EmptyModelOutputError as e:
             ab_logger.warning(
-                "MsgProcessor: LLM 空输出，回退原文 (%s): %s",
+                "MsgProcessor: empty LLM output for (%s): %s",
                 provider_key,
                 e,
             )
             return None
         except Exception:
-            ab_logger.exception("MsgProcessor: LLM 调用失败 (%s)", provider_key)
+            ab_logger.exception("MsgProcessor: LLM call failed (%s)", provider_key)
             return None
 
     def _llm_meta(
@@ -188,26 +171,21 @@ class MsgProcessorStar(Star):
             req: Mutable request about to be sent to the provider.
         """
         try:
-            doc = self._rules_doc()
-            if not any(r.get("target") == "llm_request" and r.get("enabled", True) for r in doc.get("rules", []) if isinstance(r, dict)):
+            doc = self._store.active()
+            rules = [r for r in doc["rules"] if r.get("target") == "llm_request"]
+            if not rules:
                 return
-            sender = event.message_obj.sender
-            session_key = json.dumps([
-                str(event.unified_msg_origin),
-                str(getattr(req.conversation, "cid", "") or req.session_id or ""),
-            ])
-            ctx = InjectionContext(
-                user_id=str(event.get_sender_id()),
-                user_nickname=str(getattr(sender, "nickname", "") or event.get_sender_id()),
-                group_id=str(event.get_group_id() or ""),
-                umo=str(event.unified_msg_origin),
-                session_id=str(req.session_id or event.unified_msg_origin),
-                conversation_id=str(getattr(req.conversation, "cid", "") or ""),
-                self_id=str(event.get_self_id()),
-                timezone=str(self.context.get_config(umo=event.unified_msg_origin).get("timezone") or "Asia/Shanghai"),
+            ctx = event_context(event, self.context, "request")
+            ctx.session_id = str(req.session_id or event.unified_msg_origin)
+            ctx.conversation_id = str(getattr(req.conversation, "cid", "") or "")
+            session_key = json.dumps([ctx.umo, ctx.conversation_id or ctx.session_id])
+            daily = any(
+                step.get("id") == "inject" and step.get("enabled", True)
+                and step.get("config", {}).get("schedule") == "daily"
+                for rule in rules for step in rule["pipeline"]
             )
-            async with self._injection_lock:
-                dates = await self.get_kv_data("injection_daily_dates", {})
+            async with self._injection_lock if daily else nullcontext():
+                dates = await self.get_kv_data("injection_daily_dates", {}) if daily else {}
                 result = process_request(
                     doc, req.prompt or "", req.system_prompt or "", ctx,
                     daily_dates=dates if isinstance(dates, dict) else {},
@@ -223,7 +201,7 @@ class MsgProcessorStar(Star):
                 req.prompt = result.prompt
                 req.system_prompt = result.system_prompt
                 req.extra_user_content_parts.extend(parts)
-                if result.daily_dates != dates:
+                if daily and result.daily_dates != dates:
                     await self.put_kv_data("injection_daily_dates", result.daily_dates)
             reports = event.get_extra("_msgdebugger_events", [])
             if isinstance(reports, list) and len(reports) < 100:
@@ -231,7 +209,9 @@ class MsgProcessorStar(Star):
                 report = {
                     "version": 1,
                     "source": "astrbot_plugin_msgprocessor",
-                    "kind": "prompt_injection",
+                    "kind": "prompt_injection" if any(
+                        b["module"] == "inject" for b in result.blocks
+                    ) else "request_transform",
                     "summary": f"已应用 {len(rule_ids)} 条请求规则，共 {len(result.blocks)} 项改动",
                     "data": {
                         "date": result.date,

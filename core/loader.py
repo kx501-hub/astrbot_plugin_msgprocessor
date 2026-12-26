@@ -1,15 +1,102 @@
-# -*- coding: utf-8 -*-
-"""规则 JSON 加载。"""
+"""Storage boundary shared by the AstrBot entry point and the Pages editor."""
+
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
+from .rules import SCHEMA_VERSION, injection_conditions, validate_rule, validate_rules
+
+logger = logging.getLogger(__name__)
+
 
 def load_rules_from_path(path: Path | str) -> dict[str, Any]:
-    p = Path(path)
-    if not p.is_file():
-        raise FileNotFoundError(p)
-    with open(p, "r", encoding="utf-8") as f:
-        return json.load(f)
+    """Load a document and expose old filters as ordinary, editable conditions."""
+    doc = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("rules"), list):
+        raise ValueError("规则文件需要包含 rules 列表")
+    version = doc.get("schema_version", 5)
+    if type(version) is not int or version > SCHEMA_VERSION:
+        raise ValueError("规则文件版本无法识别，请更新插件后再打开")
+    for i, rule in enumerate(doc["rules"], 1):
+        if not isinstance(rule, dict) or not isinstance(rule.get("pipeline", []), list):
+            raise ValueError(f"第 {i} 条规则的结构不完整")
+        for j, step in enumerate(rule.get("pipeline", []), 1):
+            if not isinstance(step, dict) or not isinstance(step.get("config", {}), dict):
+                raise ValueError(f"第 {i} 条规则的动作 {j} 结构不完整")
+            if step.get("id") != "inject":
+                continue
+            cfg = step.get("config", {})
+            if version < SCHEMA_VERSION and cfg.get("schedule") == "daily":
+                rule.setdefault("defer_daily", True)
+            when = cfg.get("when")
+            if isinstance(when, dict) and all(
+                isinstance(when.get(k, []), list) for k in ("group_ids", "user_ids")
+            ):
+                legacy = injection_conditions(when)
+                if legacy:
+                    if step.get("conditions"):
+                        legacy = {"mode": "all", "items": [legacy, step["conditions"]]}
+                    step["conditions"] = legacy
+                del cfg["when"]
+    return {**doc, "schema_version": SCHEMA_VERSION}
+
+
+class RuleStore:
+    """Keep a usable runtime snapshot while retaining editable drafts on disk."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._revision = ""
+        self._active: dict[str, Any] = {"schema_version": SCHEMA_VERSION, "rules": []}
+
+    def revision(self) -> str:
+        """Return a lightweight conflict token for concurrent editors."""
+        stat = self.path.stat()
+        return f"{stat.st_mtime_ns}-{stat.st_size}"
+
+    def active(self) -> dict[str, Any]:
+        """Refresh on file changes and isolate invalid rules from healthy ones."""
+        try:
+            revision = self.revision()
+            if self._revision == revision:
+                return self._active
+            self._revision = revision
+            doc = load_rules_from_path(self.path)
+        except (ValueError, OSError, TypeError, RecursionError):
+            logger.exception("MsgProcessor: could not reload rules, keeping previous snapshot")
+            return self._active
+        rules = []
+        ids = set()
+        for rule in doc["rules"]:
+            if not rule.get("enabled", True):
+                continue
+            try:
+                validate_rule(rule)
+                if rule["id"] in ids:
+                    raise ValueError("Duplicate rule ID")
+            except (ValueError, TypeError, OverflowError):
+                logger.exception("MsgProcessor: ignoring invalid rule %s", rule.get("id"))
+                continue
+            ids.add(rule["id"])
+            rules.append(rule)
+        self._active = {**doc, "rules": rules}
+        return self._active
+
+    def read(self) -> dict[str, Any]:
+        """Return the editable document, including disabled and incomplete rules."""
+        revision = self.revision()
+        return {**load_rules_from_path(self.path), "revision": revision}
+
+    def save(self, doc: dict[str, Any], revision: str | None) -> str:
+        """Validate, reject a stale edit and replace the document atomically."""
+        validate_rules(doc)
+        if revision is not None and revision != self.revision():
+            raise FileExistsError("规则已在其他页面或文件中修改，请保留当前草稿并重新加载")
+        temporary = self.path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(self.path)
+        self._revision = ""
+        return self.revision()

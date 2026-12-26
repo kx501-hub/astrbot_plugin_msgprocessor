@@ -69,9 +69,9 @@ def split_by_literal_marker(text: str, cfg: dict[str, Any]) -> list[str]:
     trim_start = bool(cfg.get("trim_part_start", True))
     trim_end = bool(cfg.get("trim_part_end", True))
     if delete_literal:
-        parts = text.split(literal)
+        parts = text.split(literal, 31)
     else:
-        raw = text.split(literal)
+        raw = text.split(literal, 31)
         parts = [raw[0]]
         for chunk in raw[1:]:
             parts.append(literal + chunk)

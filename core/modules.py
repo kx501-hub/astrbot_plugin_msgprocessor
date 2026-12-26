@@ -9,37 +9,16 @@ from __future__ import annotations
 import re
 from typing import Any, Callable
 
-from .conditions import eval_condition
+from .conditions import eval_condition, regex_flags
+from .context import render_template
 from .models import MatchHit, ModuleResult, ProcessingContext
-from .markers import has_literal_marker, split_by_literal_marker
+from .markers import has_literal_marker, split_by_literal_marker, unescape_config_literal
 
 ModuleFn = Callable[[str, dict[str, Any], ProcessingContext, MatchHit | None], ModuleResult]
 
-_BACKSLASH_PLACEHOLDER = "\x00"
+TEXT_MODULES = frozenset({"replace", "delete", "prepend", "append", "template", "trim", "clear"})
 
 _GUARD_OUTCOMES = frozenset({"pass", "block", "halt", "goto"})
-
-
-def _unescape_config_literal(s: str) -> str:
-    """配置字面量中的 ``\\n``、``\\t``、``\\\\`` 等转为实际字符。"""
-    out = s.replace("\\\\", _BACKSLASH_PLACEHOLDER)
-    out = out.replace("\\n", "\n").replace("\\r", "\r").replace("\\t", "\t")
-    return out.replace(_BACKSLASH_PLACEHOLDER, "\\")
-
-
-def _parse_regex_flags(raw: Any) -> int:
-    if isinstance(raw, str):
-        names = [s.strip() for s in raw.split(",") if s.strip()]
-    elif isinstance(raw, list):
-        names = [str(s).strip() for s in raw if str(s).strip()]
-    else:
-        names = []
-    bits = 0
-    for name in names:
-        key = name.upper().replace("RE.", "")
-        if hasattr(re, key):
-            bits |= int(getattr(re, key))
-    return bits
 
 
 def _parse_guard_outcome(raw: Any, *, default: str = "pass") -> str:
@@ -76,27 +55,72 @@ def mod_noop(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: MatchH
 
 def mod_replace(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: MatchHit | None) -> ModuleResult:
     """在当前工作区内替换：默认字面量；可选 regex 模式（re.sub）。"""
-    _ = ctx, hit
-    out = text
     old = cfg.get("from")
-    if (not isinstance(old, str)) or old == "":
-        return ModuleResult(out)
-    to_val = str(cfg.get("to", ""))
+    if not isinstance(old, str) or not old:
+        return ModuleResult(text)
+    new = str(cfg.get("to", ""))
+    count = int(cfg.get("count") or 0)
+    if cfg.get("regex"):
+        return ModuleResult(re.sub(old, new, text, count=count, flags=regex_flags(cfg.get("regex_flags"))))
+    if cfg.get("ignore_case"):
+        return ModuleResult(re.sub(re.escape(old), lambda _: new, text, count=count, flags=re.I))
+    return ModuleResult(text.replace(old, new, count or -1))
 
-    if bool(cfg.get("regex", False)):
-        try:
-            out = re.sub(old, to_val, out, flags=_parse_regex_flags(cfg.get("regex_flags")))
-        except re.error:
-            return ModuleResult(out)
-        return ModuleResult(out)
 
-    out = out.replace(old, to_val)
-    return ModuleResult(out)
+def mod_template(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: MatchHit | None) -> ModuleResult:
+    """Format the current text and optional regex captures."""
+    values = dict(ctx.extra["values"])
+    if hit:
+        values.update({f"group{i}": value or "" for i, value in enumerate(hit.groups, 1)})
+        values["match"] = hit.region_text
+    return ModuleResult(render_template(cfg.get("template", ""), values, text))
+
+
+def mod_trim(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: MatchHit | None) -> ModuleResult:
+    """Remove whitespace at the edges or normalize repeated blank lines."""
+    mode = cfg.get("mode", "both")
+    if mode == "lines":
+        return ModuleResult(re.sub(r"(?:\r?\n[^\S\r\n]*){2,}(?=\r?\n)", "\n", text))
+    if mode == "spaces":
+        return ModuleResult(re.sub(r"[^\S\r\n]+", " ", text))
+    if mode == "left":
+        return ModuleResult(text.lstrip())
+    if mode == "right":
+        return ModuleResult(text.rstrip())
+    return ModuleResult(text.strip())
+
+
+def mod_split(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: MatchHit | None) -> ModuleResult:
+    """Split long texts without discarding any remaining content."""
+    mode = cfg.get("mode", "paragraph")
+    if mode == "length":
+        size = int(cfg.get("size", 500))
+        parts = [text[i:i + size] for i in range(0, min(len(text), 31 * size), size)]
+        if len(text) > 31 * size:
+            parts.append(text[31 * size:])
+    else:
+        pattern = r"\r?\n" if mode == "line" else r"\r?\n(?:[^\S\r\n]*\r?\n)+"
+        if mode == "regex":
+            pattern = cfg["pattern"]
+        parts = []
+        cursor = 0
+        for match in re.finditer(pattern, text):
+            part = text[cursor:match.start()]
+            if part.strip():
+                parts.append(part)
+            cursor = match.end()
+            if len(parts) >= 31:
+                break
+        if text[cursor:].strip():
+            parts.append(text[cursor:])
+    if len(parts) <= 1:
+        return ModuleResult(parts[0] if parts else text)
+    return ModuleResult(parts[0], split_parts=parts)
 
 
 def translate_llm_fallback(text: str, cfg: dict[str, Any]) -> str:
     """未注入 AI翻译或调用失败时的回退：前缀 + 原文。"""
-    prefix = _unescape_config_literal(str(cfg.get("prefix", "[译]")))
+    prefix = unescape_config_literal(str(cfg.get("prefix", "[译]")))
     return prefix + text
 
 
@@ -108,14 +132,14 @@ def review_llm_fallback(text: str, cfg: dict[str, Any]) -> str:
 
 def mod_append(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: MatchHit | None) -> ModuleResult:
     _ = ctx, hit
-    suffix = _unescape_config_literal(str(cfg.get("text", "")))
+    suffix = unescape_config_literal(str(cfg.get("text", "")))
     return ModuleResult(text + suffix)
 
 
 def mod_prepend(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: MatchHit | None) -> ModuleResult:
     """在命中段前拼接字面量前缀（``prefix + text``）。"""
     _ = ctx, hit
-    prefix = _unescape_config_literal(str(cfg.get("prefix", "")))
+    prefix = unescape_config_literal(str(cfg.get("prefix", "")))
     return ModuleResult(prefix + text)
 
 
@@ -166,6 +190,12 @@ def mod_delete(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: Matc
 
 BUILTIN_MODULES: dict[str, ModuleFn] = {
     "noop": mod_noop,
+    "template": mod_template,
+    "trim": mod_trim,
+    "split": mod_split,
+    "clear": lambda *_: ModuleResult(""),
+    "block": lambda *_: ModuleResult("", drop=True),
+    "halt": lambda text, *_: ModuleResult(text, halt=True),
     "replace": mod_replace,
     "delete": mod_delete,
     "prepend": mod_prepend,

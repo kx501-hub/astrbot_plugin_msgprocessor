@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from functools import lru_cache
+from .conditions import regex_flags
 from typing import Any
 
 from .models import MatchHit, Span
@@ -17,22 +17,6 @@ def _match_hit_plain(slice_text: str, rs: int, re_: int, global_offset: int) -> 
     return MatchHit(span=sp, region_span=sp, region_text=slice_text[rs:re_], groups=())
 
 
-def _parse_flags(names: list[str] | None) -> int:
-    if not names:
-        return 0
-    bits = 0
-    for name in names:
-        key = name.upper().replace("RE.", "")
-        if hasattr(re, key):
-            bits |= int(getattr(re, key))
-    return bits
-
-
-@lru_cache(maxsize=512)
-def _compile_cached(pattern: str, flags_key: tuple[str, ...]) -> re.Pattern[str]:
-    return re.compile(pattern, _parse_flags(list(flags_key)))
-
-
 def find_hits_regex(
     slice_text: str,
     global_offset: int,
@@ -42,8 +26,7 @@ def find_hits_regex(
     *,
     max_matches: int,
 ) -> list[MatchHit]:
-    fk = tuple(flags or ())
-    rx = _compile_cached(pattern, fk)
+    rx = re.compile(pattern, regex_flags(flags))
     hits: list[MatchHit] = []
     unlimited = max_matches <= 0
     for m in rx.finditer(slice_text):
@@ -51,18 +34,20 @@ def find_hits_regex(
             break
         kind = (region_cfg or {}).get("kind", "match")
         if kind == "group":
-            g = (region_cfg or {}).get("index")
-            if g is None:
-                g = (region_cfg or {}).get("name")
-            rs, re_ = m.span(g) if isinstance(g, (int, str)) else m.span()
+            g = region_cfg.get("name") or region_cfg.get("index", 0)
+            if not region_cfg.get("name"):
+                g = int(g)
+            rs, re_ = m.span(g)
         else:
             rs, re_ = m.span()
+        if rs < 0:
+            continue
         rel = Span(rs, re_)
         glob = Span(global_offset + rel.start, global_offset + rel.end)
         region_text = slice_text[rs:re_]
         hits.append(
             MatchHit(
-                span=glob,
+                span=Span(global_offset + m.start(), global_offset + m.end()),
                 region_span=glob,
                 region_text=region_text,
                 groups=m.groups(),
@@ -80,7 +65,7 @@ def find_hits_simple(
 ) -> list[MatchHit]:
     op = (cfg.get("op") or "contains").lower()
     value = cfg.get("value")
-    if value is None or not isinstance(value, str):
+    if not isinstance(value, str) or not value:
         return []
     ignore_case = bool(cfg.get("ignore_case", False))
     hay = slice_text.lower() if ignore_case else slice_text

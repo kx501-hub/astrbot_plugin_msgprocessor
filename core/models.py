@@ -49,11 +49,50 @@ class ModuleResult:
 
 
 @dataclass(frozen=True)
+class Mention:
+    """A verified platform target bound to a range in a plain message."""
+
+    start: int
+    end: int
+    user_id: str
+    name: str
+
+    def shift(self, offset: int) -> Mention:
+        return Mention(self.start + offset, self.end + offset, self.user_id, self.name)
+
+
+@dataclass(frozen=True)
 class ProcessSegment:
-    """处理结果中的一条待发消息段（当前仅纯文本）。"""
+    """One outgoing batch with optional native mentions."""
 
     text: str
     type: str = "plain"
+    mentions: tuple[Mention, ...] = ()
+
+    def slice(self, start: int, end: int) -> ProcessSegment:
+        return ProcessSegment(
+            self.text[start:end],
+            mentions=tuple(m.shift(-start) for m in self.mentions if start <= m.start and m.end <= end),
+        )
+
+    def rewrite(self, text: str) -> ProcessSegment:
+        """Keep mentions only in unchanged ranges after a text operation."""
+        if text == self.text:
+            return self
+        if not self.mentions:
+            return ProcessSegment(text)
+        start = 0
+        shorter = min(len(text), len(self.text))
+        while start < shorter and text[start] == self.text[start]:
+            start += 1
+        end = 0
+        while end < shorter - start and text[-end - 1] == self.text[-end - 1]:
+            end += 1
+        delta = len(text) - len(self.text)
+        return ProcessSegment(text, mentions=tuple(
+            m if m.end <= start else m.shift(delta) for m in self.mentions
+            if m.end <= start or m.start >= len(self.text) - end
+        ))
 
 
 @dataclass(frozen=True)
@@ -63,6 +102,7 @@ class ProcessEffect:
     kind: str
     rule_id: str = ""
     detail: str = ""
+    step: str = ""
 
 
 @dataclass
@@ -74,7 +114,7 @@ class ProcessResult:
 
     @property
     def unchanged(self) -> bool:
-        return not self.dropped and len(self.segments) == 1 and self.segments[0].text == self.input
+        return not self.dropped and self.segments == [ProcessSegment(self.input)]
 
     def to_legacy_output(self) -> str | list[str] | None:
         if self.dropped:
@@ -92,7 +132,7 @@ class ProcessResult:
             "input": self.input,
             "segments": [{"type": s.type, "text": s.text} for s in self.segments],
             "effects": [
-                {"kind": e.kind, "rule_id": e.rule_id, "detail": e.detail} for e in self.effects
+                {"kind": e.kind, "rule_id": e.rule_id, "detail": e.detail, "step": e.step} for e in self.effects
             ],
             "unchanged": self.unchanged,
             "dropped": self.dropped,

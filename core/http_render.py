@@ -10,7 +10,7 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .segment_markers import build_image_base64_marker
+from urllib.parse import quote, urlsplit
 
 _METHODS = frozenset({"GET", "POST"})
 _TEXT_PLACEHOLDER = "{{text}}"
@@ -94,12 +94,18 @@ def _fetch_bytes(url: str, *, method: str, body: bytes | None, timeout_s: float)
         req = urllib.request.Request(url, headers=headers, method="GET")
 
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        return resp.read()
+        limit = 16 * 1024 * 1024
+        data = resp.read(limit + 1)
+        return data if len(data) <= limit else b""
 
 
 async def render_image_http(text: str, cfg: dict[str, Any]) -> str:
-    """请求 cfg.url 并将返回字节编码为 image_base64 段标记。"""
-    url = _apply_text_template(cfg.get("url"), text).strip()
+    """Render the message as an image, returning unadorned base64 on success."""
+    template = str(cfg.get("url") or "").strip()
+    parsed = urlsplit(template)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or "{" in parsed.netloc:
+        return ""
+    url = _apply_text_template(template, quote(text, safe=""))
     if not url:
         return ""
     method = _parse_method(cfg.get("method"))
@@ -120,19 +126,13 @@ async def render_image_http(text: str, cfg: dict[str, Any]) -> str:
     try:
         data = await asyncio.to_thread(_fetch_bytes, url, method=method, body=body, timeout_s=timeout_s)
     except (urllib.error.URLError, ValueError, OSError) as exc:
-        logger.warning("render_image: request failed url=%s err=%s", url, exc)
+        logger.warning("render_image: request failed: %s", type(exc).__name__)
         return ""
     if not data:
-        logger.warning("render_image: empty response from %s", url)
+        logger.warning("render_image: empty or oversized image")
         return ""
     if not _looks_like_image(data):
-        preview = data[:120].decode("utf-8", errors="replace")
-        logger.warning(
-            "render_image: response is not image bytes from %s preview=%r "
-            "(check json:false for AstrBot t2i /generate)",
-            url,
-            preview,
-        )
+        logger.warning("render_image: expected image data from renderer")
         return ""
     b64 = base64.b64encode(data).decode("ascii")
-    return build_image_base64_marker(b64)
+    return b64

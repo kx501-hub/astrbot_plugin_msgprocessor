@@ -6,7 +6,6 @@ import asyncio
 import re
 from collections.abc import Callable
 from typing import Any
-from uuid import uuid4
 
 from astrbot.api import logger as ab_logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
@@ -15,7 +14,10 @@ from astrbot.api.star import Context
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
 
+from .core.context import MessageContext
 from .core.engine import process_message_async
+from .core.models import Mention
+from .core.steps import Budget
 from .core.outbound import parse_delay_policy, plain_char_count, send_follow_ups
 
 _EXTRA_PENDING = "_mp_pending_batches"
@@ -25,30 +27,23 @@ def _has_content(batch: list[Any]) -> bool:
     return any(not isinstance(item, Plain) or item.text.strip() for item in batch)
 
 
-def _text_components(
-    comp: Any,
-    text: str,
-    targets: dict[str, str | None],
-    pattern: re.Pattern[str],
-) -> list[Any]:
-    """Resolve unambiguous names to native mentions."""
-    components: list[Any] = []
-    cursor = 0
-    for match in pattern.finditer(text):
-        name = match.group(1)
-        target = targets[name]
-        if target is None:
-            # Ambiguous full names must also prevent shorter prefix matches.
-            continue
-        if match.start() > cursor:
-            components.append(Plain(text[cursor : match.start()]))
-        components.append(At(qq=target, name=name))
-        cursor = match.end()
-    if not components:
-        return [comp]
-    if cursor < len(text):
-        components.append(Plain(text[cursor:]))
-    return components
+def event_context(event: AstrMessageEvent, context: Context, source: str) -> MessageContext:
+    """Read the actual sender and chat, including the original incoming text."""
+    umo = event.unified_msg_origin
+    return MessageContext(
+        source=source,
+        user_id=str(event.get_sender_id() or ""),
+        user_nickname=str(event.get_sender_name() or event.get_sender_id() or ""),
+        group_id=str(event.get_group_id() or ""),
+        self_id=str(event.get_self_id() or ""),
+        session_id=str(event.get_session_id() or ""),
+        umo=str(umo),
+        incoming=str(event.get_message_str() or ""),
+        platform=str(event.get_platform_name() or ""),
+        platform_id=str(event.get_platform_id() or ""),
+        timezone=str(context.get_config(umo=umo).get("timezone") or "Asia/Shanghai"),
+        chat="private" if event.is_private_chat() else "group" if event.get_group_id() else "other",
+    )
 
 
 def _image_from_base64(b64: str) -> Any:
@@ -205,14 +200,28 @@ class Delivery:
         batches: list[list[Any]] = [[]]
         targets: dict[str, str | None] | None = None
         mention_pattern: re.Pattern[str] | None = None
-        mentions: dict[str, At] = {}
-        token_prefix = f"\ue000{uuid4().hex}:"
+        if event is not None:
+            source = "llm" if event.get_result().is_llm_result() else "reply"
+            context = event_context(event, self.context, source)
+        else:
+            target = MessageSession.from_str(session) if isinstance(session, str) else session
+            platform = self.context.get_platform_inst(target.platform_id)
+            name = platform.meta().name if platform else ""
+            group = target.message_type == MessageType.GROUP_MESSAGE
+            private = target.message_type == MessageType.FRIEND_MESSAGE
+            session_id = target.session_id
+            group_id = session_id.split("_")[-1] if name == "aiocqhttp" else session_id
+            context = MessageContext(
+                source="proactive", umo=str(target), session_id=session_id,
+                platform_id=target.platform_id, platform=name,
+                chat="group" if group else "private" if private else "other",
+                group_id=group_id if group else "", user_id=session_id if private else "",
+                timezone=str(self.context.get_config(umo=str(target)).get("timezone") or "Asia/Shanghai"),
+            )
 
-        async def convert_mentions(text: str) -> str:
+        async def convert_mentions(text: str) -> list[Mention]:
             """Fetch the member list lazily, at most once per chain."""
             nonlocal targets, mention_pattern
-            if "@" not in text:
-                return text
             if targets is None:
                 targets = await self._mention_targets(event=event, session=session)
                 if targets:
@@ -225,18 +234,18 @@ class Delivery:
                         + r")(?=$|[\s，。！？、；：,.!?;:（）()\[\]{}<>“”‘’\"'@])"
                     )
             if mention_pattern is None:
-                return text
-            pieces: list[str] = []
-            for item in _text_components(Plain(text), text, targets, mention_pattern):
-                if isinstance(item, At):
-                    token = f"{token_prefix}{len(mentions)}\ue001"
-                    mentions[token] = item
-                    pieces.append(token)
-                else:
-                    pieces.append(item.text)
-            return "".join(pieces)
+                return []
+            resolved = []
+            for match in mention_pattern.finditer(text):
+                name = match.group(1)
+                user_id = targets.get(name)
+                if user_id:
+                    resolved.append(Mention(match.start(), match.end(), user_id, name))
+            return resolved
 
-        processing_meta = {**meta, "mention": convert_mentions}
+        processing_meta = {
+            **meta, "mention": convert_mentions, "context": context, "budget": Budget()
+        }
 
         for comp in chain:
             if not isinstance(comp, Plain) or not comp.text:
@@ -251,31 +260,18 @@ class Delivery:
                     batches.append([])
                 if segment.type == "image_base64":
                     batches[-1].append(_image_from_base64(segment.text))
+                elif segment.mentions:
+                    cursor = 0
+                    for mention in segment.mentions:
+                        if mention.start > cursor:
+                            batches[-1].append(Plain(segment.text[cursor:mention.start]))
+                        batches[-1].append(At(qq=mention.user_id, name=mention.name))
+                        cursor = mention.end
+                    if cursor < len(segment.text):
+                        batches[-1].append(Plain(segment.text[cursor:]))
                 elif segment.text == comp.text:
                     batches[-1].append(comp)
-                else:
+                elif segment.text:
                     batches[-1].append(Plain(segment.text))
-
-        # Only markers originating from this chain can become native mentions.
-        if mentions:
-            token_pattern = re.compile("|".join(re.escape(token) for token in mentions))
-            for batch in batches:
-                converted: list[Any] = []
-                for comp in batch:
-                    if not isinstance(comp, Plain):
-                        converted.append(comp)
-                        continue
-                    cursor = 0
-                    for match in token_pattern.finditer(comp.text):
-                        if match.start() > cursor:
-                            converted.append(Plain(comp.text[cursor:match.start()]))
-                        mention = mentions[match.group(0)]
-                        converted.append(At(qq=mention.qq, name=mention.name))
-                        cursor = match.end()
-                    if cursor == 0:
-                        converted.append(comp)
-                    elif cursor < len(comp.text):
-                        converted.append(Plain(comp.text[cursor:]))
-                batch[:] = converted
 
         return [batch for batch in batches if _has_content(batch)]
