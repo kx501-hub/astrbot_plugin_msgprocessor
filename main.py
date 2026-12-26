@@ -4,37 +4,27 @@ from __future__ import annotations
 
 import asyncio
 import json
-import re
 import shutil
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from astrbot.api import logger as ab_logger
-from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import At, Image, Plain
+from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 from astrbot.core.agent.message import TextPart
 from astrbot.core.exceptions import EmptyModelOutputError
-from astrbot.core.platform.message_session import MessageSession
-from astrbot.core.platform.message_type import MessageType
 
-from .core.config import build_config, parse_delay_policy
-from .core.engine import process_message_async
+from .core.config import build_config
 from .core.injection import InjectionContext, process_request
 from .core.loader import load_rules_from_path
 from .core.modules import review_llm_fallback, translate_llm_fallback
-from .core.outbound import plain_char_count, send_follow_ups
 from .core.prompts import render_llm_prompt, resolve_step_prompt
 from .core.page import PageAPI
+from .delivery import Delivery
 
 _ROOT = Path(__file__).resolve().parent
 _SAMPLE_RULES = _ROOT / "sample_rules.json"
-
-_send_patched = False
-_star_ref: Any = None
-_EXTRA_PENDING = "_mp_pending_batches"
 
 
 def _llm_provider(cfg: dict[str, Any], key: str) -> tuple[bool, str | None]:
@@ -56,125 +46,6 @@ _DEFAULT_REVIEW_PROMPT = (
 )
 
 
-def _plain_nonempty(comp: Any) -> bool:
-    text = getattr(comp, "text", None)
-    return isinstance(text, str) and bool(text.strip())
-
-
-def _has_content(batch: list[Any]) -> bool:
-    for comp in batch:
-        if _plain_nonempty(comp):
-            return True
-        if getattr(comp, "text", None) is None:
-            return True
-    return False
-
-
-def _plain(comp: Any, text: str) -> Any:
-    try:
-        return type(comp)(text)
-    except Exception:
-        return Plain(text)
-
-
-def _text_components(
-    comp: Any,
-    text: str,
-    targets: dict[str, str | None],
-    pattern: re.Pattern[str],
-) -> list[Any]:
-    """将唯一匹配群成员昵称或群名片的文本转换为 At 组件。"""
-    components: list[Any] = []
-    cursor = 0
-    for match in pattern.finditer(text):
-        name = match.group(1)
-        target = targets[name]
-        if target is None:
-            # 重名也参与完整名称匹配，避免退而匹配更短的名称。
-            continue
-        if match.start() > cursor:
-            components.append(_plain(comp, text[cursor : match.start()]))
-        components.append(At(qq=target, name=name))
-        cursor = match.end()
-    if not components:
-        return [comp]
-    if cursor < len(text):
-        components.append(_plain(comp, text[cursor:]))
-    return components
-
-
-def _image_from_base64(b64: str) -> Any:
-    try:
-        return Image.fromBase64(b64)
-    except Exception:
-        return Plain("[image]")
-
-
-def _preview(s: Any, max_len: int = 120) -> str:
-    text = "" if s is None else str(s)
-    text = text.replace("\n", "\\n")
-    if len(text) <= max_len:
-        return text
-    return text[: max_len - 3] + "..."
-
-
-def _patch_send(star: Any) -> None:
-    global _send_patched, _star_ref
-    _star_ref = star
-    if _send_patched:
-        return
-    _send_patched = True
-    orig = Context.send_message
-
-    async def wrapped(self_ctx: Any, session: Any, message_chain: Any) -> bool:
-        ref = _star_ref
-        if ref is None or not ref._cfg.get("process_messages", True):
-            return await orig(self_ctx, session, message_chain)
-        chain = getattr(message_chain, "chain", None)
-        if not isinstance(chain, list) or not chain:
-            return await orig(self_ctx, session, message_chain)
-        try:
-            umo = session if isinstance(session, str) else str(session)
-            doc = ref._rules_doc()
-            meta = ref._llm_meta(None, proactive_umo=umo)
-            first, rest, dropped = await ref._split_chain(chain, doc, meta, session=session)
-            if dropped:
-                return True
-            chain[:] = first
-            if not chain:
-                return True
-            ok = await orig(self_ctx, session, message_chain)
-            delay = parse_delay_policy(ref._cfg)
-
-            async def send_one(batch: list[Any]) -> None:
-                await orig(self_ctx, session, MessageChain(batch))
-
-            await send_follow_ups(
-                rest,
-                send_one=send_one,
-                delay=delay,
-                char_count=plain_char_count,
-                has_content=_has_content,
-            )
-            return ok
-        except Exception:
-            ab_logger.exception("MsgProcessor: send_message patch 异常")
-        return await orig(self_ctx, session, message_chain)
-
-    Context.send_message = wrapped  # type: ignore[method-assign]
-    Context._mp_send_message_orig = orig  # type: ignore[attr-defined]
-
-
-def _unpatch_send() -> None:
-    global _send_patched, _star_ref
-    _star_ref = None
-    orig = getattr(Context, "_mp_send_message_orig", None)
-    if orig is not None:
-        Context.send_message = orig  # type: ignore[method-assign]
-        delattr(Context, "_mp_send_message_orig")
-    _send_patched = False
-
-
 class MsgProcessorStar(Star):
     def __init__(self, context: Context, config: Any = None) -> None:
         super().__init__(context)
@@ -191,7 +62,7 @@ class MsgProcessorStar(Star):
         self._rules_mtime: float | None = None
         self._rules_cache: dict[str, Any] | None = None
         self._page_api = PageAPI(context, self._rules_path)
-        _patch_send(self)
+        self._delivery = Delivery(context, self._cfg, self._rules_doc, self._llm_meta)
 
     def _init_rules(self) -> None:
         if self._rules_path.is_file():
@@ -228,178 +99,7 @@ class MsgProcessorStar(Star):
             if getattr(api[1], "__self__", None) is not self._page_api
         ]
         ab_logger.info("MsgProcessor stopped")
-        _unpatch_send()
-
-    async def _mention_targets(
-        self,
-        *,
-        event: AstrMessageEvent | None,
-        session: str | MessageSession | None,
-    ) -> dict[str, str | None]:
-        """查询目标 QQ 群的昵称、群名片与 ID；重名标为不可转换。"""
-        try:
-            routing: dict[str, Any] = {}
-            if event is not None:
-                if event.get_platform_name() != "aiocqhttp" or not event.get_group_id():
-                    return {}
-                group_id = event.get_group_id()
-                bot = event.bot
-                if event.get_self_id():
-                    routing["self_id"] = event.get_self_id()
-            else:
-                if session is None:
-                    return {}
-                target = MessageSession.from_str(session) if isinstance(session, str) else session
-                if target.message_type != MessageType.GROUP_MESSAGE:
-                    return {}
-                platform = self.context.get_platform_inst(target.platform_id)
-                if platform is None or platform.meta().name != "aiocqhttp":
-                    return {}
-                bot = platform.get_client()
-                # 与 OneBot 适配器主动发送时的独立会话群号解析保持一致。
-                group_id = target.session_id.split("_")[-1]
-            members = await asyncio.wait_for(
-                bot.call_action("get_group_member_list", group_id=int(group_id), **routing),
-                timeout=10,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # 平台 API 的异常类型由适配器决定；查询失败时继续发送原文。
-            ab_logger.warning("MsgProcessor: 查询提及目标失败，保留原文：%s", exc)
-            return {}
-
-        if not isinstance(members, list):
-            return {}
-        names: dict[str, set[str]] = {}
-        for member in members:
-            if not isinstance(member, dict) or member.get("user_id") is None:
-                continue
-            user_id = str(member["user_id"])
-            if not user_id.isdigit():
-                continue
-            for key in ("nickname", "card"):
-                name = member.get(key)
-                if isinstance(name, str) and name.strip():
-                    names.setdefault(name, set()).add(user_id)
-        return {
-            name: next(iter(ids)) if len(ids) == 1 else None
-            for name, ids in names.items()
-        }
-
-    async def _split_chain(
-        self,
-        chain: list[Any],
-        doc: dict[str, Any],
-        meta: dict[str, Any],
-        *,
-        event: AstrMessageEvent | None = None,
-        session: str | MessageSession | None = None,
-    ) -> tuple[list[Any], list[list[Any]], bool]:
-        batches: list[list[Any]] = [[]]
-        targets: dict[str, str | None] | None = None
-        mention_pattern: re.Pattern[str] | None = None
-        mentions: dict[str, At] = {}
-        token_prefix = f"\ue000{uuid4().hex}:"
-
-        async def convert_mentions(text: str) -> str:
-            """只在流水线实际执行提及模块时查询，并复用本条消息链的查询结果。"""
-            nonlocal targets, mention_pattern
-            if "@" not in text:
-                return text
-            if targets is None:
-                targets = await self._mention_targets(event=event, session=session)
-                if targets:
-                    names = "|".join(
-                        re.escape(name) for name in sorted(targets, key=len, reverse=True)
-                    )
-                    # 完整名称后必须是结束、空白或标点，避免误匹配昵称前缀。
-                    mention_pattern = re.compile(
-                        r"(?<![A-Za-z0-9_@])@(" + names
-                        + r")(?=$|[\s，。！？、；：,.!?;:（）()\[\]{}<>“”‘’\"'@])"
-                    )
-            if mention_pattern is None:
-                return text
-            pieces: list[str] = []
-            for item in _text_components(Plain(text), text, targets, mention_pattern):
-                if isinstance(item, At):
-                    token = f"{token_prefix}{len(mentions)}\ue001"
-                    mentions[token] = item
-                    pieces.append(token)
-                else:
-                    pieces.append(item.text)
-            return "".join(pieces)
-
-        processing_meta = {**meta, "mention": convert_mentions}
-
-        for comp in chain:
-            text = getattr(comp, "text", None)
-            if not isinstance(text, str) or text == "":
-                batches[-1].append(comp)
-                continue
-
-            result = await process_message_async(doc, text, meta=processing_meta)
-            if result.dropped or not result.segments:
-                continue
-
-            segs = result.segments
-            if len(segs) > 1:
-                for idx, seg in enumerate(segs):
-                    if seg.type == "image_base64":
-                        new_comps = [_image_from_base64(seg.text)]
-                    else:
-                        new_comps = [_plain(comp, seg.text)]
-                    if idx == 0:
-                        batches[-1].extend(new_comps)
-                    else:
-                        batches.append(new_comps)
-                continue
-
-            seg = segs[0]
-            if seg.type == "image_base64":
-                batches[-1].append(_image_from_base64(seg.text))
-                continue
-
-            out = seg.text
-            if out != text:
-                try:
-                    setattr(comp, "text", out)
-                except Exception:
-                    comp = _plain(comp, out)
-            batches[-1].append(comp)
-
-        # 只还原当前消息链中由提及模块生成的组件标记。
-        if mentions:
-            token_pattern = re.compile("|".join(re.escape(token) for token in mentions))
-            for batch in batches:
-                converted: list[Any] = []
-                for comp in batch:
-                    if not isinstance(comp, Plain):
-                        converted.append(comp)
-                        continue
-                    cursor = 0
-                    for match in token_pattern.finditer(comp.text):
-                        if match.start() > cursor:
-                            converted.append(_plain(comp, comp.text[cursor:match.start()]))
-                        mention = mentions[match.group(0)]
-                        converted.append(At(qq=mention.qq, name=mention.name))
-                        cursor = match.end()
-                    if cursor == 0:
-                        converted.append(comp)
-                    elif cursor < len(comp.text):
-                        converted.append(_plain(comp, comp.text[cursor:]))
-                batch[:] = converted
-
-        if not batches:
-            return [], [], True
-        first = batches[0]
-        rest = batches[1:]
-        while first and not _has_content(first) and rest:
-            first = rest.pop(0)
-        rest = [b for b in rest if _has_content(b)]
-        if not _has_content(first):
-            return [], [], True
-        return first, rest, False
+        self._delivery.close()
 
     async def _llm_generate_text(
         self,
@@ -525,74 +225,37 @@ class MsgProcessorStar(Star):
                 req.extra_user_content_parts.extend(parts)
                 if result.daily_dates != dates:
                     await self.put_kv_data("injection_daily_dates", result.daily_dates)
-            previous = event.get_extra("_md_injection")
-            trace = previous if isinstance(previous, dict) else {}
-            event.set_extra("_md_injection", {
-                **trace,
-                "source": "astrbot_plugin_msgprocessor",
-                "date": result.date,
-                "session_key": session_key,
-                "rule_ids": list(trace.get("rule_ids", [])) + [b["rule_id"] for b in result.blocks],
-                "blocks": list(trace.get("blocks", [])) + result.blocks,
-            })
+            reports = event.get_extra("_msgdebugger_events", [])
+            if isinstance(reports, list) and len(reports) < 100:
+                rule_ids = list(dict.fromkeys(block["rule_id"] for block in result.blocks))
+                report = {
+                    "version": 1,
+                    "source": "astrbot_plugin_msgprocessor",
+                    "kind": "prompt_injection",
+                    "summary": f"已应用 {len(rule_ids)} 条请求规则，共 {len(result.blocks)} 项改动",
+                    "data": {
+                        "date": result.date,
+                        "session_key": session_key,
+                        "rule_ids": rule_ids,
+                        "blocks": result.blocks,
+                    },
+                }
+                event.set_extra("_msgdebugger_events", [*reports, report])
         except Exception:
-            ab_logger.exception("MsgProcessor: LLM request injection failed")
-
-    @filter.on_llm_response()
-    async def on_llm_response(self, event: AstrMessageEvent, resp: Any) -> None:
-        try:
-            out = getattr(resp, "completion_text", None)
-            ab_logger.debug("MsgProcessor: on_llm_response preview=%s", _preview(out))
-        except Exception:
-            ab_logger.exception("MsgProcessor: on_llm_response 异常")
+            ab_logger.exception("MsgProcessor: LLM request processing failed")
 
     @filter.on_decorating_result()
     async def on_decorating_result(self, event: AstrMessageEvent) -> None:
+        """Apply rules to an outgoing reply before AstrBot sends it."""
         try:
-            result = event.get_result()
-            chain = getattr(result, "chain", None)
-            if not isinstance(chain, list) or not chain:
-                return
-            if not self._cfg.get("process_messages", True):
-                return
-
-            doc = self._rules_doc()
-            meta = self._llm_meta(event)
-            first, rest, dropped = await self._split_chain(chain, doc, meta, event=event)
-            if dropped:
-                chain.clear()
-                return
-            chain[:] = first
-            if rest:
-                event.set_extra(_EXTRA_PENDING, rest)
-                ab_logger.debug(
-                    "MsgProcessor: split %s messages (1 now + %s follow-up)",
-                    len(rest) + 1,
-                    len(rest),
-                )
+            await self._delivery.decorate(event)
         except Exception:
-            ab_logger.exception("MsgProcessor: on_decorating_result 异常")
+            ab_logger.exception("MsgProcessor: could not prepare reply")
 
     @filter.after_message_sent()
     async def on_after_sent(self, event: AstrMessageEvent) -> None:
-        pending = event.get_extra(_EXTRA_PENDING)
-        if not pending:
-            return
-        event.set_extra(_EXTRA_PENDING, None)
-        if not isinstance(pending, list):
-            return
-        delay = parse_delay_policy(self._cfg)
-
-        async def send_one(batch: list[Any]) -> None:
-            try:
-                await event.send(MessageChain(batch))
-            except Exception:
-                ab_logger.exception("MsgProcessor: 发送拆分消息失败")
-
-        await send_follow_ups(
-            pending,
-            send_one=send_one,
-            delay=delay,
-            char_count=plain_char_count,
-            has_content=lambda b: isinstance(b, list) and _has_content(b),
-        )
+        """Send subsequent parts of a split reply in order."""
+        try:
+            await self._delivery.after_sent(event)
+        except Exception:
+            ab_logger.exception("MsgProcessor: follow-up delivery failed")

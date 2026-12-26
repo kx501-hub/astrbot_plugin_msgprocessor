@@ -80,12 +80,12 @@ def plain_char_count(batch: Any) -> int:
 async def send_follow_ups(
     items: list[T],
     *,
-    send_one: Callable[[T], Awaitable[None]],
+    send_one: Callable[[T], Awaitable[bool | None]],
     delay: DelayPolicy,
     char_count: Callable[[T], int] | None = None,
     has_content: Callable[[T], bool] | None = None,
-) -> None:
-    """发送后续段；首段由调用方自行发送。"""
+) -> bool:
+    """Send follow-ups in order and stop when delivery explicitly fails."""
     count_fn = char_count or (lambda _item: 0)
     for item in items:
         if has_content is not None and not has_content(item):
@@ -93,4 +93,6 @@ async def send_follow_ups(
         sec = delay.seconds_for(count_fn(item))
         if sec > 0:
             await asyncio.sleep(sec)
-        await send_one(item)
+        if await send_one(item) is False:
+            return False
+    return True
