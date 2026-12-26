@@ -36,6 +36,10 @@ def _inject(
     text = render_template(cfg["template"], values, result.prompt).strip()
     if not text:
         return "", "模板展开后没有内容"
+    existing = result.system_prompt if position.startswith("system_") else result.prompt
+    combined = len(text) + (len(existing) if position.endswith(("_start", "_end")) else 0)
+    if combined > MAX_OUTPUT:
+        return "", "注入后内容过长，保留原文"
     if position == "message_replace":
         if not result.prompt.strip():
             return "", "原消息为空，跳过包装"
@@ -178,7 +182,8 @@ def process_request(
                 setattr(result, target, text)
                 position = target
                 title = "用户消息" if target == "prompt" else "系统提示词"
-                detail = f"{title}从 {len(current)} 字改为 {len(text)} 字"
+                detail = (f"已改写{title}，字数不变" if len(current) == len(text)
+                          else f"{title}从 {len(current)} 字改为 {len(text)} 字")
                 # Do not copy potentially sensitive system prompts into plugin reports.
                 block = {"before_len": len(current), "text_len": len(text)}
             else:

@@ -90,6 +90,11 @@ class RuleStore:
                 return self._active
             self._revision = revision
             doc = load_rules_from_path(self.path)
+        except FileNotFoundError:
+            if self._revision != "missing":
+                logger.warning("MsgProcessor: rules file is missing, keeping previous snapshot")
+                self._revision = "missing"
+            return self._active
         except (ValueError, OSError, TypeError, RecursionError):
             logger.exception("MsgProcessor: could not reload rules, keeping previous snapshot")
             return self._active

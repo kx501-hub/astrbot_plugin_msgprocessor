@@ -184,7 +184,7 @@ class MsgProcessorStar(Star):
                 and step.get("config", {}).get("schedule") == "daily"
                 for rule in rules for step in rule["pipeline"]
             )
-            async with self._injection_lock if daily else nullcontext():
+            async with (self._injection_lock if daily else nullcontext()):
                 dates = await self.get_kv_data("injection_daily_dates", {}) if daily else {}
                 result = process_request(
                     doc, req.prompt or "", req.system_prompt or "", ctx,
