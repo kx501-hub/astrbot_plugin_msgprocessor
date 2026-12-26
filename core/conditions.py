@@ -41,6 +41,8 @@ def regex_flags(raw: Any) -> int:
     """Accept only flags that make sense for text matching."""
     names = raw.split(",") if isinstance(raw, str) else raw or []
     bits = 0
+    if not isinstance(names, (list, tuple)):
+        raise ValueError("请检查正则选项格式")
     for name in names:
         key = str(name).strip().upper().removeprefix("RE.")
         if key in {"A", "ASCII", "I", "IGNORECASE", "M", "MULTILINE", "S", "DOTALL",
@@ -134,7 +136,9 @@ def _extract_number(text: str, cfg: dict[str, Any]) -> float | None:
         return None
 
 
-def _eval_date_op(op: str, parsed: datetime, cfg: dict[str, Any]) -> bool:
+def _eval_date_op(
+    op: str, parsed: datetime, cfg: dict[str, Any], now: datetime | None
+) -> bool:
     dt = _as_utc(parsed)
 
     if op == "date_before_at":
@@ -150,8 +154,7 @@ def _eval_date_op(op: str, parsed: datetime, cfg: dict[str, Any]) -> bool:
         return dt >= _as_utc(anchor)
 
     days = _parse_float(cfg.get("days"), 7.0)
-    now = datetime.now(timezone.utc)
-    age = now - dt
+    age = _as_utc(now or datetime.now(timezone.utc)) - dt
     if op == "date_outside_days":
         return age > timedelta(days=days)
     if op == "date_within_days":
@@ -202,7 +205,7 @@ def _text_length(text: str, cfg: dict[str, Any]) -> int:
     return len(text)
 
 
-def eval_condition(text: str, cfg: dict[str, Any]) -> bool:
+def eval_condition(text: str, cfg: dict[str, Any], *, now: datetime | None = None) -> bool:
     """单条运算型条件，作用于当前工作区文本；未配置 op 时视为恒成立。"""
     op = str(cfg.get("op") or "").strip().lower()
     if not op:
@@ -214,7 +217,7 @@ def eval_condition(text: str, cfg: dict[str, Any]) -> bool:
         parsed = _parse_date_from_text(source, cfg)
         if parsed is None:
             return _flag_true(cfg.get("if_no_date"))
-        return _eval_date_op(op, parsed, cfg)
+        return _eval_date_op(op, parsed, cfg, now)
 
     if op in _REGEX_OPS:
         return _eval_regex_op(op, source, cfg)
@@ -236,6 +239,7 @@ def eval_condition(text: str, cfg: dict[str, Any]) -> bool:
 
 
 FIELD_NAMES = {
+    "components": "消息组件",
     "text": "当前文本", "original": "原始文本", "length": "当前字数", "number": "文本中的数字",
     "prompt": "用户消息", "system_prompt": "系统提示词", "incoming": "收到的消息",
     "chat": "会话类型", "source": "消息来源", "user_id": "用户 ID", "user_nickname": "用户昵称",
@@ -254,6 +258,8 @@ def _compare(node: dict[str, Any], text: str, values: dict[str, str]) -> bool:
         return eval_condition(text, {**node, "op": f"{field}_{op}"})
     actual = text if field == "text" else values.get(field, "")
     expected = node.get("value", "")
+    if op == "has":
+        return expected in actual.split(",")
     if op == "empty":
         return not actual.strip()
     if op == "between":

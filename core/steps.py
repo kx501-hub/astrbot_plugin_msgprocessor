@@ -8,12 +8,13 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Generator
 from dataclasses import dataclass, field
-from typing import Any
+from io import StringIO
+from typing import Any, TypeVar
 
 from .conditions import evaluate
 from .context import explain
 from .http_render import render_image_http
-from .matchers import find_hits
+from .matchers import iter_hits
 from .models import MatchHit, ModuleResult, ProcessEffect, ProcessingContext, ProcessSegment
 from .modules import BUILTIN_MODULES, review_llm_fallback, translate_llm_fallback
 from .rules import EXTERNAL, SCOPES
@@ -24,6 +25,7 @@ MAX_OUTPUT = 4_000_000
 
 Step = dict[str, Any]
 Segment = ProcessSegment
+T = TypeVar("T")
 
 
 @dataclass
@@ -54,13 +56,23 @@ def sections(pipeline: list[Step]) -> list[tuple[Step | None, list[Step]]]:
     """A scope boundary always owns its following actions, even when disabled."""
     groups: list[tuple[Step | None, list[Step]]] = [(None, [])]
     for index, step in enumerate(pipeline, 1):
-        if not step.get("label"):
-            step = {**step, "label": f"s{index}"}
-        if step["id"] in SCOPES:
+        step = {**step, "label": step.get("label") or f"s{index}", "_ordinal": index}
+        if step["id"] == "inject":
+            groups.append((None, [step]))
+        elif step["id"] in SCOPES:
             groups.append((step, []))
         else:
             groups[-1][1].append(step)
     return groups
+
+
+def offline(pipeline: Generator[Awaitable[Any], Any, T]) -> T:
+    """Finish a pure pipeline without creating or nesting an event loop."""
+    try:
+        next(pipeline)
+    except StopIteration as finished:
+        return finished.value
+    raise RuntimeError("Offline processing must not request external operations")
 
 
 def _external(
@@ -153,7 +165,7 @@ def _transform(
                 destination = labels.get(result.goto, -1)
                 if destination >= index:
                     index = destination
-                    explain(effects, "jump", rid, f"跳到 {result.goto}", label)
+                    explain(effects, "jump", rid, f"跳到动作 {actions[destination]['_ordinal']}", label)
                 continue
             if result.split_parts:
                 extra = len(result.split_parts) - 1
@@ -169,7 +181,9 @@ def _transform(
                 explain(effects, "skip", rid, "输出过长，保留原文", label)
                 continue
             if result.text != part.text:
-                explain(effects, "apply", rid, f"从 {len(part.text)} 字改为 {len(result.text)} 字", label)
+                detail = ("已改写，字数不变" if len(part.text) == len(result.text)
+                          else f"从 {len(part.text)} 字改为 {len(result.text)} 字")
+                explain(effects, "apply", rid, detail, label)
                 part = part.rewrite(result.text)
             else:
                 explain(effects, "same", rid, "继续执行" if mid == "guard" else "文本无变化", label)
@@ -178,60 +192,60 @@ def _transform(
     return done
 
 
-def _local(
+def transform_range(
     part: Segment, scope: Step, actions: list[Step], rule: Step, run: Execution
 ) -> Generator[Awaitable[Any], Any, list[Branch]]:
+    """Apply the same local actions to outbound and request text."""
     cfg, rid, label = scope["config"], rule["id"], scope["label"]
     maximum = int((rule.get("limits") or {}).get("max_matches", 0))
-    hits = find_hits(part.text, 0, cfg["matcher"], cfg.get("region"), max_matches=maximum)
-    if not hits:
-        explain(run.effects, "skip", rid, "未找到匹配范围，跳过这组动作", label)
-        return [Branch(part)]
-    explain(run.effects, "apply", rid, f"找到 {len(hits)} 处匹配", label)
+    hits = iter_hits(part.text, cfg["matcher"], cfg.get("region"), maximum=maximum)
     output: list[Branch] = []
-    fragments: list[Segment] = []
-    cursor = 0
+    buffer = StringIO()
+    mentions = []
+    cursor = size = count = 0
     halted = False
-    size = 0
-    for index, hit in enumerate(hits):
+
+    def append(fragment: Segment) -> None:
+        nonlocal size
+        offset = buffer.tell()
+        mentions.extend(m.shift(offset) for m in fragment.mentions)
+        buffer.write(fragment.text)
+        size += len(fragment.text)
+
+    for hit in hits:
         start, end = hit.region_span.start, hit.region_span.end
-        if start < cursor:
-            continue
-        ctx = ProcessingContext(part.text, rid, {
-            "values": run.values, "hit_index": index, "hit_count": len(hits),
-        })
+        if count == 0:
+            explain(run.effects, "apply", rid, "已定位匹配区域", label)
+        ctx = ProcessingContext(part.text, rid, {"values": run.values, "hit_index": count})
+        count += 1
         result = yield from _transform(part.slice(start, end), actions, ctx, hit, run)
         if not result:
             return []
-        if result[0].segment.type != "plain":
+        if any(branch.segment.type != "plain" for branch in result):
             return result
-        fragments.append(part.slice(cursor, start))
-        size += start - cursor
+        if cursor < start:
+            append(part.slice(cursor, start))
         for i, branch in enumerate(result):
             if i:
-                output.append(Branch(_join(fragments), halted=halted))
-                fragments = []
-            fragments.append(branch.segment)
-            size += len(branch.segment.text)
-            halted |= branch.halted
+                output.append(Branch(Segment(buffer.getvalue(), mentions=tuple(mentions)), halted=halted))
+                buffer = StringIO()
+                mentions.clear()
+            append(branch.segment)
+            halted = branch.halted
         if size > MAX_OUTPUT:
             explain(run.effects, "skip", rid, "局部改写结果过长，保留原文", label)
             return [Branch(part)]
         cursor = end
         if halted:
             break
-    fragments.append(part.slice(cursor, len(part.text)))
-    output.append(Branch(_join(fragments), halted=halted))
+    if not count:
+        explain(run.effects, "skip", rid, "未找到匹配范围，跳过这组动作", label)
+        return [Branch(part)]
+    if count > 1:
+        explain(run.effects, "info", rid, f"共匹配 {count} 处", label)
+    append(part.slice(cursor, len(part.text)))
+    output.append(Branch(Segment(buffer.getvalue(), mentions=tuple(mentions)), halted=halted))
     return output
-
-
-def _join(parts: list[Segment]) -> Segment:
-    mentions = []
-    offset = 0
-    for part in parts:
-        mentions.extend(m.shift(offset) for m in part.mentions)
-        offset += len(part.text)
-    return Segment("".join(p.text for p in parts), mentions=tuple(mentions))
 
 
 def apply_rule(
@@ -259,13 +273,17 @@ def apply_rule(
                 output.append(branch)
                 continue
             if scope:
+                if not scope.get("enabled", True):
+                    explain(run.effects, "skip", rid, "范围已停用", scope["label"])
+                    output.append(branch)
+                    continue
                 passed, reason = evaluate(scope.get("conditions"), part.text, run.values)
-                if not scope.get("enabled", True) or not passed:
+                if not passed:
                     explain(run.effects, "skip", rid, reason or "范围已停用", scope["label"])
                     output.append(branch)
                     continue
             if scope and scope["id"] == "locate":
-                result = yield from _local(part, scope, actions, rule, run)
+                result = yield from transform_range(part, scope, actions, rule, run)
             else:
                 ctx = ProcessingContext(part.text, rid, {"values": run.values})
                 result = yield from _transform(part, actions, ctx, None, run)

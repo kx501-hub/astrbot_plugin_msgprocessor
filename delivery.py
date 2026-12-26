@@ -27,11 +27,18 @@ def _has_content(batch: list[Any]) -> bool:
     return any(not isinstance(item, Plain) or item.text.strip() for item in batch)
 
 
+def _component_types(chain: list[Any]) -> str:
+    return ",".join(sorted({
+        str(getattr(item.type, "value", item.type)) for item in chain if hasattr(item, "type")
+    }))
+
+
 def event_context(event: AstrMessageEvent, context: Context, source: str) -> MessageContext:
     """Read the actual sender and chat, including the original incoming text."""
     umo = event.unified_msg_origin
     return MessageContext(
         source=source,
+        components=_component_types(event.get_messages()) if source == "request" else "",
         user_id=str(event.get_sender_id() or ""),
         user_nickname=str(event.get_sender_name() or event.get_sender_id() or ""),
         group_id=str(event.get_group_id() or ""),
@@ -197,6 +204,8 @@ class Delivery:
         event: AstrMessageEvent | None = None,
         session: str | MessageSession | None = None,
     ) -> list[list[Any]]:
+        if not any(rule.get("target", "outbound") == "outbound" for rule in doc["rules"]):
+            return [chain.copy()]
         batches: list[list[Any]] = [[]]
         targets: dict[str, str | None] | None = None
         mention_pattern: re.Pattern[str] | None = None
@@ -218,6 +227,8 @@ class Delivery:
                 group_id=group_id if group else "", user_id=session_id if private else "",
                 timezone=str(self.context.get_config(umo=str(target)).get("timezone") or "Asia/Shanghai"),
             )
+
+        context.components = _component_types(chain)
 
         async def convert_mentions(text: str) -> list[Mention]:
             """Fetch the member list lazily, at most once per chain."""

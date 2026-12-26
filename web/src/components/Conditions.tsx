@@ -1,12 +1,12 @@
 import { Braces, CaseSensitive, ChevronRight, Plus, X } from "lucide-react"
-import { asGroup, chats, sources } from "../types"
+import { asGroup, chats, components, sources } from "../types"
 import type { Condition, Group, Predicate, Target } from "../types"
 import { CheckField, IconButton, OptionsList, Select } from "./Controls"
 import type { Options } from "./Controls"
 
 const days = ["星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日"]
 const enums: Record<string, Options> = {
-  chat: chats, source: sources, weekday: Object.fromEntries(days.map(day => [day, day])),
+  chat: chats, source: sources, components, weekday: Object.fromEntries(days.map(day => [day, day])),
 }
 
 const textOps = {
@@ -16,6 +16,7 @@ const textOps = {
 const numberOps = { gt: "大于", gte: "大于等于", lt: "小于", lte: "小于等于", eq: "等于", ne: "不等于" }
 
 function operators(field: string): Options {
+  if (field === "components") return { has: "包含" }
   if (field === "number" || field === "length") return numberOps
   if (field === "time" || field === "date") return { between: "在范围内", equals: "等于" }
   if (enums[field]) return { equals: "是", one_of: "属于任一" }
@@ -23,7 +24,7 @@ function operators(field: string): Options {
 }
 
 const inverse: Options = {
-  contains: "不包含", equals: "不等于", startswith: "开头不是", endswith: "结尾不是",
+  has: "不包含", contains: "不包含", equals: "不等于", startswith: "开头不是", endswith: "结尾不是",
   contains_any: "均不包含", one_of: "不属于", regex: "不匹配正则", empty: "不为空",
   gt: "不大于", gte: "小于", lt: "不小于", lte: "大于", eq: "不等于", ne: "等于", between: "不在范围内",
 }
@@ -53,7 +54,7 @@ function FieldSelect({ target, value, change }: { target: Target; value: string;
   return <Select label="条件字段" value={value} onChange={change}>
     <optgroup label="内容">
       <OptionsList options={{
-        text: "当前文本", original: "原始文本", length: "当前字数", number: "文本中的数字", ...fields,
+        text: "当前文本", original: "原始文本", length: "当前字数", number: "文本中的数字", components: "消息组件", ...fields,
       }} />
     </optgroup>
     <optgroup label="会话与身份">
@@ -120,6 +121,7 @@ function ConditionRow({ node, change, remove, target }: {
         onClick={() => update({ ignore_case: !node.ignore_case })}><CaseSensitive size={17} /></IconButton>}
       <IconButton label="移除条件" onClick={remove}><X size={15} /></IconButton>
     </div>
+    {field === "components" && <small className="condition-extra">按{target === "llm_request" ? "收到的" : "发送前的"}原始消息链判断，组件本身保持不变。</small>}
     {field === "length" && <div className="condition-extra"><CheckField checked={node.count === "chars_no_ws"}
       onChange={on => update({ count: on ? "chars_no_ws" : "chars" })}>忽略空白字符</CheckField></div>}
     {field === "number" && <div className="condition-extra">

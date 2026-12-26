@@ -4,7 +4,7 @@ import {
   ListFilter, Maximize, MessageSquareText, RemoveFormatting, Replace, Scissors, SpellCheck,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
-import type { Step, Target } from "./types"
+import type { Condition, Rule, Step, Target } from "./types"
 import { markerModes, positions, splitModes, trimModes } from "./types"
 
 interface Action {
@@ -40,7 +40,7 @@ export const actions: Record<string, Action> = {
 export function available(target: Target, id: string) {
   const action = actions[id]
   return action?.group === "文本" || id === "halt" || id === "noop" ||
-    (target === "llm_request" ? id === "inject" : action && id !== "inject")
+    (target === "llm_request" ? ["inject", "locate", "whole"].includes(id) : action && id !== "inject")
 }
 
 export const actionName = (id: string) => actions[id]?.name ?? id
@@ -84,4 +84,33 @@ export function summary({ id, config: c }: Step): string {
     case "review_llm": case "translate_llm": return short(c.prompt ?? c.instruction) || "使用插件默认提示词"
     default: return actions[id]?.hint ?? "无法识别的动作"
   }
+}
+
+
+export function moveConflicts(rule: Rule, target: Target) {
+  const issues: string[] = []
+  const check = (condition: Condition | undefined, title: string) => {
+    if (!condition) return
+    if ("items" in condition) {
+      for (const item of condition.items) check(item, title)
+      return
+    }
+    if (target === "llm_request" && condition.field === "source") issues.push(title + "用到了消息来源")
+    if (target === "outbound" && ["prompt", "system_prompt"].includes(condition.field)) {
+      issues.push(title + "用到了请求字段")
+    }
+  }
+  check(rule.conditions, "生效条件")
+  rule.pipeline.forEach((step, i) => {
+    const label = "动作 " + (i + 1) + "「" + actionName(step.id) + "」"
+    if (!available(target, step.id)) issues.push(label + "仅适用于当前分类")
+    else if (target === "outbound") {
+      if (step.config.field === "system_prompt") issues.push(label + "正在改写系统提示词")
+      if (/\{\{\s*(prompt|user_message|system_prompt)\s*\}\}/.test(String(step.config.template ?? ""))) {
+        issues.push(label + "含有请求专用变量")
+      }
+    }
+    check(step.conditions, label + "的条件")
+  })
+  return [...new Set(issues)]
 }

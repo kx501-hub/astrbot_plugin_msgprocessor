@@ -54,7 +54,7 @@ class PageAPI:
         try:
             doc = self.store.read()
             try:
-                validate_rules(doc)
+                validate_rules(doc, allow_drafts=True)
             except (TypeError, ValueError) as exc:
                 doc["warning"] = str(exc)
             return json_response(doc)

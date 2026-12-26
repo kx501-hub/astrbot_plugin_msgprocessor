@@ -4,6 +4,7 @@ import {
   Save, Undo2, Workflow, X,
 } from "lucide-react"
 import { errorMessage, fetchRules, saveRules, standalone } from "./api"
+import { moveConflicts } from "./catalog"
 import { byOrder, copyRule, key, targetNames, titleOf } from "./types"
 import type { Rule, RulesDocument, Target } from "./types"
 import { Dialog, IconButton } from "./components/Controls"
@@ -11,7 +12,7 @@ import { RuleList, CreateRule } from "./components/RuleList"
 import RuleEditor from "./components/RuleEditor"
 import TestBench from "./components/TestBench"
 
-type Modal = "create" | "delete" | "reload"
+type Modal = "create" | "delete" | "reload" | "move"
 interface Snapshot {
   rules: Rule[]
   target: Target
@@ -30,15 +31,18 @@ function Workspace({ initial, reload }: { initial: RulesDocument; reload: () => 
   const [target, setTarget] = useState<Target>(initial.rules.some(r => r.target === "outbound")
     ? "outbound" : initial.rules[0]?.target ?? "outbound")
   const [selectedId, setSelected] = useState<string>()
+  const otherTarget = target === "outbound" ? "llm_request" : "outbound"
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState(initial.warning ?? "")
   const [modal, setModal] = useState<Modal>()
   const [showList, setList] = useState(false)
+  const [filterReset, setFilterReset] = useState(0)
   const [showPreview, setPreview] = useState(() => window.matchMedia("(min-width: 1250px)").matches)
   const history = useRef<History>({ past: [], future: [], at: 0 })
   const { rules } = doc
   const current = rules.filter(r => r.target === target).sort(byOrder)
   const selected = current.find(r => r.id === selectedId) ?? current[0]
+  const issues = modal === "move" && selected ? moveConflicts(selected, otherTarget) : []
   const dirty = saved !== rules && JSON.stringify(saved) !== JSON.stringify(rules)
   const close = () => setModal(undefined)
   const choose = (id: string) => {
@@ -81,6 +85,7 @@ function Workspace({ initial, reload }: { initial: RulesDocument; reload: () => 
     edit(rules.map(r => r.id === id ? { ...r, ...data } : r))
   }
   function create(stage: Target, name: string, sample?: Rule) {
+    setFilterReset(n => n + 1)
     const rule: Rule = sample ? copyRule(sample, name || titleOf(sample)) : {
       id: `rule_${key()}`, name: name || "未命名规则", target: stage,
       enabled: false, priority: 0, pipeline: [],
@@ -176,10 +181,11 @@ function Workspace({ initial, reload }: { initial: RulesDocument; reload: () => 
       {(showList || showPreview) && <button type="button" tabIndex={-1} aria-label="收起侧栏"
         className={`scrim ${showList ? "list-scrim" : "preview-scrim"}`}
         onClick={() => showList ? setList(false) : setPreview(false)} />}
-      <RuleList rules={rules} target={target} selected={selected} select={choose} switchTarget={switchTarget}
+      <RuleList key={filterReset} rules={rules} target={target} selected={selected} select={choose} switchTarget={switchTarget}
         setEnabled={(id, enabled) => modify(id, { enabled })} open={showList} close={() => setList(false)} add={() => setModal("create")} />
       {selected
         ? <RuleEditor key={selected.id} rule={selected} update={data => modify(selected.id, data)}
+            move={() => setModal("move")}
             copy={() => create(target, titleOf(selected) + " · 副本", selected)} remove={() => setModal("delete")}
             list={() => { setList(true); setPreview(false) }} />
         : <main className="no-rules">
@@ -192,6 +198,23 @@ function Workspace({ initial, reload }: { initial: RulesDocument; reload: () => 
         open={showPreview} close={() => setPreview(false)} />
     </div>
     {modal === "create" && <CreateRule initial={target} create={create} close={close} />}
+    {modal === "move" && selected && <Dialog title={"移动到「" + targetNames[otherTarget] + "」"} close={close}>
+      {issues.length ? <>
+        <p>以下配置无法直接用于新分类。请先调整，或复制规则后再修改。</p>
+        <ul className="conflicts">{issues.map(issue => <li key={issue}>{issue}</li>)}</ul>
+      </> : <p>将保留条件和动作。移动后会先停用这条规则，便于在新分类中试运行。</p>}
+      <div className="dialog-footer">
+        <button className="btn" onClick={close}>取消</button>
+        {issues.length ? <button className="btn primary" onClick={() => create(target, titleOf(selected) + " · 副本", selected)}>复制到当前分类</button>
+          : <button className="btn primary" onClick={() => {
+            setFilterReset(n => n + 1)
+            modify(selected.id, { target: otherTarget, enabled: false })
+            setTarget(otherTarget)
+            setSelected(selected.id)
+            close()
+          }}>移动规则</button>}
+      </div>
+    </Dialog>}
     {modal === "delete" && selected && <Dialog title="删除这条规则？" close={close}>
       <p>将删除「{titleOf(selected)}」及其全部动作，保存后生效。</p>
       <div className="dialog-footer"><button className="btn" onClick={close}>取消</button>

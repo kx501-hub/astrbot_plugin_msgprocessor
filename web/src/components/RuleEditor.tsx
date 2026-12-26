@@ -1,6 +1,6 @@
 import { useState } from "react"
 import {
-  ChevronDown, Copy, Filter, Gauge, List, MoreHorizontal, Pencil, Settings2, Trash2,
+  ArrowLeftRight, ChevronDown, Copy, Filter, Gauge, List, MoreHorizontal, Pencil, Settings2, Trash2,
 } from "lucide-react"
 import { targetNames, titleOf } from "../types"
 import type { Rule } from "../types"
@@ -11,12 +11,13 @@ import PipelineEditor from "./PipelineEditor"
 interface Props {
   rule: Rule
   update: (patch: Partial<Rule>) => void
+  move: () => void
   copy: () => void
   remove: () => void
   list: () => void
 }
 
-export default function RuleEditor({ rule, update, copy, remove, list }: Props) {
+export default function RuleEditor({ rule, update, copy, move, remove, list }: Props) {
   const [showSettings, setSettings] = useState(false)
   const [menu, setMenu] = useState(false)
   const request = rule.target === "llm_request"
@@ -45,6 +46,7 @@ export default function RuleEditor({ rule, update, copy, remove, list }: Props) 
               <IconButton label="规则操作" aria-expanded={menu} onClick={() => setMenu(!menu)}><MoreHorizontal size={18} /></IconButton>
               {menu && <div className="menu-popup">
                 <button onClick={() => { setMenu(false); copy() }}><Copy />复制规则</button>
+                <button onClick={() => { setMenu(false); move() }}><ArrowLeftRight />移动到另一分类</button>
                 <button className="danger-text" onClick={() => { setMenu(false); remove() }}><Trash2 />删除规则</button>
               </div>}
             </div>
@@ -66,10 +68,10 @@ export default function RuleEditor({ rule, update, copy, remove, list }: Props) 
             <NumberField label="字数上限" min={0} value={limits.max_message_length ?? 0}
               onChange={max_message_length => update({ limits: { ...limits, max_message_length } })} />
           </Field>
-          {!request && <Field label="每次定位最多匹配" hint="0 为不限，按文字出现顺序匹配。">
+          <Field label="每次定位最多匹配" hint="0 为不限，按文字出现顺序匹配。">
             <NumberField label="每次定位最多匹配" min={0} value={limits.max_matches ?? 0}
               onChange={max_matches => update({ limits: { ...limits, max_matches } })} />
-          </Field>}
+          </Field>
           {request && <CheckField checked={!!rule.defer_daily} onChange={defer_daily => update({ defer_daily })}>
             每日注入统一放到最后（旧版顺序）
           </CheckField>}

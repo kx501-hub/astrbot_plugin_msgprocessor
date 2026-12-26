@@ -63,6 +63,9 @@ export interface Preview {
 }
 
 export const targetNames = { outbound: "消息发送", llm_request: "LLM 请求" }
+export const components = {
+  Plain: "文本", Image: "图片", At: "提及", Reply: "引用", Record: "语音", Video: "视频", File: "文件", Face: "表情",
+}
 export const sources = { llm: "模型回复", reply: "其他回复", proactive: "主动发送" }
 export const chats = { private: "私聊", group: "群聊", other: "其他会话" }
 export const positions = {

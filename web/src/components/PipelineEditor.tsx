@@ -64,7 +64,7 @@ function StepCard({ step, rule, index, scope, open, toggle, change, remove, move
   const action = actions[id]
   const Icon = action?.icon ?? SlidersHorizontal
   const patch = (data: Config) => change({ config: { ...config, ...data } })
-  const props = { step, patch, target: rule.target }
+  const props = { step, patch, target: rule.target, local: scope != null }
   const group = action?.group
   const boundary = scopeIds.includes(id)
   const conditionCount = countConditions(step.conditions)
@@ -79,7 +79,7 @@ function StepCard({ step, rule, index, scope, open, toggle, change, remove, move
     return true
   })
   return <li ref={setNodeRef} style={{ transform: CSS.Transform.toString(transform), transition }}
-    className={["step-wrap", isDragging && "dragging", scope && "in-scope", boundary && "boundary"].filter(Boolean).join(" ")}>
+    className={["step-wrap", isDragging && "dragging", scope != null && "in-scope", boundary && "boundary"].filter(Boolean).join(" ")}>
     <div className={`step-card ${open ? "open" : ""} ${disabled ? "is-disabled" : ""}`} data-step={step.label}>
       <div className="step-header">
         <button type="button" className="grip" {...attributes} {...listeners} aria-label={`移动第 ${index + 1} 个动作`}>
@@ -91,7 +91,7 @@ function StepCard({ step, rule, index, scope, open, toggle, change, remove, move
             <span className="step-name"><span className="step-number">{index + 1}.</span> {actionName(id)}
               {conditionCount > 0 && <span className="tag"><Filter size={11} />{conditionCount}</span>}
               {scope && <span className="tag scope-tag">范围 {scope}</span>}
-              {rule.target === "llm_request" && group === "文本" &&
+              {rule.target === "llm_request" && !scope && (group === "文本" || id === "locate") &&
                 <span className="tag">{config.field === "system_prompt" ? "系统" : "用户"}</span>}
             </span>
             <span className={invalidJump ? "danger-text" : ""}>
@@ -186,7 +186,7 @@ export default function PipelineEditor({ rule, change }: { rule: Rule; change: (
       <SortableContext items={pipeline.map(step => step.label)} strategy={verticalListSortingStrategy}>
         <ol className="steps">
           {pipeline.map((step, index) => {
-            if (scopeIds.includes(step.id)) scope = step.id === "locate" ? index + 1 : undefined
+            if (scopeIds.includes(step.id) || step.id === "inject") scope = step.id === "locate" ? index + 1 : undefined
             return <StepCard key={step.label} step={step} rule={rule} index={index}
               scope={step.id === "locate" ? undefined : scope} open={open.has(step.label)}
               toggle={() => toggle(step.label)}

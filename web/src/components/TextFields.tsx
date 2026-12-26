@@ -8,13 +8,14 @@ export interface EditorProps {
   step: Step
   target: Target
   patch: (data: Config) => void
+  local?: boolean
 }
 
 function Template({ step, target, patch }: EditorProps) {
   const area = useRef<HTMLTextAreaElement>(null)
   const text = String(step.config.template ?? "")
   const dynamic = target === "llm_request"
-    ? ["prompt", "system_prompt", "content", "user", "id", "user_message"]
+    ? ["prompt", "system_prompt", "content", "user", "id", "user_message", ...(step.id === "inject" ? [] : ["match", "group1", "group2"])]
     : ["match", "group1", "group2"]
   const variables = ["text", "original", ...dynamic, "date", "time", "datetime", "weekday", "user_nickname", "user_id",
     "group_id", "session_id", "platform", "platform_id", "self_id", "incoming", "umo", "chat", "source"]
@@ -66,7 +67,7 @@ export default function TextFields(props: EditorProps) {
     {c.schedule === "daily" && <small className="full">每个动作独立计次。系统提示词只在注入的这次请求中生效。</small>}
   </>
   return <>
-    {target === "llm_request" && <Field label="改写对象" full>
+    {target === "llm_request" && !props.local && <Field label="改写对象" full>
       <Select label="改写对象" value={String(c.field ?? "prompt")} options={{ prompt: "用户消息", system_prompt: "系统提示词" }}
         onChange={field => patch({ field })} />
     </Field>}

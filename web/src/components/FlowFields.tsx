@@ -8,7 +8,7 @@ const flagHint = "I 忽略大小写，M 多行，S 包含换行，多个选项�
 const flagNames = (text: string) => text.split(",").map(s => s.trim()).filter(Boolean)
 const truth = (v: unknown) => ["yes", "true", "1"].includes(String(v).toLowerCase())
 
-function Location({ step, patch }: EditorProps) {
+function Location({ step, patch, target }: EditorProps) {
   const matcher = (step.config.matcher ?? {}) as Config
   const region = (step.config.region ?? {}) as Config
   const type = String(matcher.type ?? "regex")
@@ -21,6 +21,10 @@ function Location({ step, patch }: EditorProps) {
     patch({ matcher: { type, ...defaults[type] }, region: { kind: "match" } })
   }
   return <>
+    {target === "llm_request" && <Field label="改写对象" full>
+      <Select label="改写对象" options={{ prompt: "用户消息", system_prompt: "系统提示词" }}
+        value={String(step.config.field ?? "prompt")} onChange={field => patch({ field })} />
+    </Field>}
     <Field label="定位方式" full>
       <Select label="定位方式" value={type} options={matchTypes} onChange={changeType} />
     </Field>
@@ -74,7 +78,7 @@ function Location({ step, patch }: EditorProps) {
         </> : <small>{side === "start" ? "从开头开始" : "直到结尾"}</small>}
       </div>
     })}
-    <small className="full">后续动作只对匹配区域生效，直到下一个范围。未匹配会跳过整组动作。</small>
+    <small className="full">后续动作只对匹配区域生效，直到下一个范围{target === "llm_request" && "或注入动作"}。未匹配会跳过整组动作。</small>
   </>
 }
 

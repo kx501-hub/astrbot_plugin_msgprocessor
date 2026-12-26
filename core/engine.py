@@ -7,7 +7,7 @@ from typing import Any
 
 from .context import MessageContext, selected_rules
 from .models import ProcessResult, ProcessSegment
-from .steps import Branch, Budget, Execution, apply_rule, sections
+from .steps import Branch, Budget, Execution, apply_rule, offline, sections
 
 ProcessOutput = str | list[str] | None
 
@@ -39,8 +39,11 @@ def _execute(
                 parts = yield from apply_rule(branch.segment, rule, groups, run)
                 output.extend(parts)
         pending = output
-    result.dropped = not pending
-    result.segments = [branch.segment for branch in pending]
+    result.segments = [
+        branch.segment for branch in pending
+        if branch.segment.type != "plain" or branch.segment.text.strip()
+    ]
+    result.dropped = not result.segments and bool(message.strip())
     return result
 
 
@@ -52,12 +55,7 @@ def process_message(
     rule_ids: list[str] | None = None,
 ) -> ProcessResult:
     """Process a preview synchronously, with no network or host callbacks."""
-    pipeline = _execute(rules_doc, message, meta or {}, rule_ids, live=False)
-    try:
-        next(pipeline)
-    except StopIteration as finished:
-        return finished.value
-    raise RuntimeError("Offline processing must not request external operations")
+    return offline(_execute(rules_doc, message, meta or {}, rule_ids, live=False))
 
 
 async def process_message_async(

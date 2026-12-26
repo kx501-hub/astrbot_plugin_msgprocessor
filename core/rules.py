@@ -16,7 +16,7 @@ SCHEMA_VERSION = 7
 POSITIONS = {"system_start", "system_end", "message_start", "message_end", "message_replace"}
 EXTERNAL = {"translate_llm", "review_llm", "render_image", "mention"}
 SCOPES = {"locate", "whole"}
-REQUEST = TEXT_MODULES | {"inject", "noop", "halt"}
+REQUEST = TEXT_MODULES | SCOPES | {"inject", "noop", "halt"}
 OUTBOUND = set(BUILTIN_MODULES) | EXTERNAL | SCOPES | {"translate_stub"}
 GUARDS = {
     "regex_search", "regex_match", "date_before_at", "date_after_at",
@@ -68,6 +68,8 @@ def validate_conditions(node: Any, target: str, depth: int = 0) -> None:
     """Reject incomplete or ambiguous expressions, including nested groups."""
     if not isinstance(node, dict):
         raise ValueError("条件必须是对象")
+    if "ignore_case" in node and not isinstance(node["ignore_case"], bool):
+        raise ValueError("忽略大小写必须为布尔值")
     if "negate" in node and not isinstance(node["negate"], bool):
         raise ValueError("取反必须为布尔值")
     if "items" in node:
@@ -88,6 +90,10 @@ def validate_conditions(node: Any, target: str, depth: int = 0) -> None:
     allowed -= {"prompt", "system_prompt"} if target == "outbound" else {"source"}
     _choice(field, allowed, "条件字段")
     op, value = node.get("op"), node.get("value")
+    if field == "components":
+        _choice(op, {"has"}, "组件判断方式")
+        _choice(value, {"Plain", "Image", "At", "Reply", "Record", "Video", "File", "Face"}, "消息组件")
+        return
     if field in {"length", "number"}:
         _choice(op, NUMERIC_OPERATORS, "比较方式")
         _number(value, "比较值")
@@ -133,6 +139,8 @@ def _validate_location(cfg: dict[str, Any]) -> None:
         _choice(region.get("kind", "match"), {"match", "group"}, "正则范围")
         if region.get("kind") == "group":
             name = region.get("name")
+            if name is not None and not name and "index" not in region:
+                raise ValueError("请填写分组名称")
             if name:
                 if name not in rx.groupindex:
                     raise ValueError(f"正则中没有名为「{name}」的分组")
@@ -179,9 +187,12 @@ def _validate_action(mid: str, cfg: dict[str, Any]) -> None:
         _validate_location(cfg)
     elif mid in {"replace", "delete"}:
         old = _text(cfg.get("from"), "查找内容")
-        _integer(cfg.get("count", 0), "替换次数")
+        if _integer(cfg.get("count", 0), "替换次数") > 2_000_000:
+            raise ValueError("替换次数过大")
         if mid == "replace" and cfg.get("regex"):
             _regex(old, cfg.get("regex_flags"), str(cfg.get("to", "")))
+    elif mid in {"append", "prepend"}:
+        _text(cfg.get("text" if mid == "append" else "prefix"), "要添加的内容")
     elif mid == "template":
         _text(cfg.get("template"), "模板")
     elif mid == "trim":
@@ -250,7 +261,7 @@ def validate_rule(rule: dict[str, Any]) -> None:
     pipeline = rule.get("pipeline", [])
     if not isinstance(pipeline, list):
         raise ValueError("动作必须是列表")
-    if not pipeline and rule.get("enabled", True):
+    if not pipeline or all(isinstance(s, dict) and s.get("id") in SCOPES for s in pipeline):
         raise ValueError("请至少添加一个动作")
     labels: set[str] = set()
     daily_ids: set[str] = set()
@@ -271,7 +282,7 @@ def validate_rule(rule: dict[str, Any]) -> None:
             cfg = step.get("config", {})
             if "conditions" in step:
                 validate_conditions(step["conditions"], target)
-            if target == "llm_request" and mid in TEXT_MODULES:
+            if target == "llm_request" and (mid in TEXT_MODULES or mid == "locate"):
                 _choice(cfg.get("field", "prompt"), {"prompt", "system_prompt"}, "改写对象")
             _validate_action(mid, cfg)
             if mid == "inject" and cfg.get("schedule") == "daily":
@@ -295,7 +306,7 @@ def validate_rule(rule: dict[str, Any]) -> None:
             raise ValueError(f"动作 {index + 1} · {exc}") from exc
 
 
-def validate_rules(doc: dict[str, Any]) -> None:
+def validate_rules(doc: dict[str, Any], *, allow_drafts: bool = False) -> None:
     """Report the rule and step that need attention in the editor."""
     if not isinstance(doc, dict) or not isinstance(doc.get("rules"), list):
         raise ValueError("规则文件需要包含 rules 列表")
@@ -308,6 +319,10 @@ def validate_rules(doc: dict[str, Any]) -> None:
             if not rid.strip() or rid in ids:
                 raise ValueError("规则标识不能为空或重复")
             ids.add(rid)
+            if allow_drafts and rule.get("enabled") is False:
+                _choice(rule.get("target", "outbound"), {"outbound", "llm_request"}, "规则分类")
+                _integer(rule.get("priority", 0), "优先级", None)
+                continue
             validate_rule(rule)
         except (TypeError, ValueError, OverflowError) as exc:
             name = rule.get("name") or rule.get("id") or f"第 {index} 条规则"

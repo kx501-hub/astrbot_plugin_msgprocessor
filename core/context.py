@@ -32,6 +32,7 @@ class MessageContext:
     incoming: str = ""
     source: str = ""
     chat: str = ""
+    components: str = ""
 
     def variables(self, original: str, now: datetime | None = None) -> dict[str, str]:
         """Resolve session and time values once per message."""
@@ -39,7 +40,12 @@ class MessageContext:
             tz = ZoneInfo(self.timezone)
         except (ZoneInfoNotFoundError, ValueError):
             tz = timezone.utc if self.timezone == "UTC" else timezone(timedelta(hours=8))
-        current = datetime.now(tz) if now is None else now.astimezone(tz)
+        if now is None:
+            current = datetime.now(tz)
+        elif now.tzinfo is None:
+            current = now.replace(tzinfo=tz)
+        else:
+            current = now.astimezone(tz)
         return {
             **asdict(self),
             "chat": self.chat or ("group" if self.group_id else "private"),
@@ -58,7 +64,8 @@ def render_template(template: str, values: dict[str, str], text: str) -> str:
     scope = {**values, "text": text}
     prompt = scope.get("prompt", text)
     scope["user_message"] = prompt
-    scope["content"] = html.escape(prompt, quote=False)
+    if "content" in template:
+        scope["content"] = html.escape(prompt, quote=False)
     return _VARIABLE.sub(lambda match: scope.get(match[1], ""), template)
 
 

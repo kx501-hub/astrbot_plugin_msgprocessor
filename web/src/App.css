@@ -584,3 +584,9 @@ dialog::backdrop, .scrim { background: #12244055; }
 @media (prefers-reduced-motion: reduce) {
   * { transition-duration: 0s !important; animation-duration: 0s !important; scroll-behavior: auto !important; }
 }
+
+.conflicts { padding-left: 20px; color: var(--muted); line-height: 1.8; margin: 0; }
+@container workspace (max-width: 470px) {
+  .step-name .tag { padding-inline: 3px; }
+  .step-info { overflow: hidden; }
+}

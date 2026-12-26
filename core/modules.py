@@ -7,6 +7,7 @@ replace 默认使用字面量 ``str.replace``。
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from typing import Any, Callable
 
 from .conditions import eval_condition, regex_flags
@@ -41,8 +42,9 @@ def _guard_result(text: str, outcome: str, cfg: dict[str, Any], when_key: str) -
 
 def mod_guard(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: MatchHit | None) -> ModuleResult:
     """条件守卫：对当前工作区文本做运算型判断，按成立/不成立配置 pass / block / halt / goto。"""
-    _ = ctx, hit
-    matched = eval_condition(text, cfg)
+    timestamp = ctx.extra.get("values", {}).get("datetime")
+    now = datetime.fromisoformat(timestamp) if timestamp else None
+    matched = eval_condition(text, cfg, now=now)
     when_key = "when_true" if matched else "when_false"
     outcome = _parse_guard_outcome(cfg.get(when_key), default="pass")
     return _guard_result(text, outcome, cfg, when_key)
@@ -69,7 +71,7 @@ def mod_replace(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: Mat
 
 def mod_template(text: str, cfg: dict[str, Any], ctx: ProcessingContext, hit: MatchHit | None) -> ModuleResult:
     """Format the current text and optional regex captures."""
-    values = dict(ctx.extra["values"])
+    values = dict(ctx.extra.get("values", {}))
     if hit:
         values.update({f"group{i}": value or "" for i, value in enumerate(hit.groups, 1)})
         values["match"] = hit.region_text

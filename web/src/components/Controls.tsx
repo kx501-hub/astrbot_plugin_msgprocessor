@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import type { ButtonHTMLAttributes, ReactNode } from "react"
 import { Check, ChevronDown, X } from "lucide-react"
 
@@ -77,6 +77,10 @@ export function Dialog({ title, children, close, wide = false }: {
 export function NumberField({ label, value, onChange, min, placeholder, max }: {
   label: string; value?: number; onChange: (value: number) => void; min?: number; max?: number; placeholder?: string
 }) {
+  const [empty, setEmpty] = useState(false)
   return <input aria-label={label} type="number" min={min} max={max} placeholder={placeholder}
-    value={value ?? ""} onChange={e => onChange(Number(e.target.value))} />
+    value={empty ? "" : value ?? ""} onBlur={() => setEmpty(false)} onChange={e => {
+      setEmpty(!e.target.value)
+      onChange(Number(e.target.value))
+    }} />
 }

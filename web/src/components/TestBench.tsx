@@ -5,7 +5,7 @@ import {
 } from "lucide-react"
 import { errorMessage, processMessage, standalone } from "../api"
 import { actionName } from "../catalog"
-import { chats, sources, titleOf } from "../types"
+import { chats, components, sources, titleOf } from "../types"
 import type { Preview, Rule, RulesDocument, Target } from "../types"
 import { Field, IconButton, Select } from "./Controls"
 
@@ -88,6 +88,18 @@ function ExampleContext({ ctx, update, incoming, setIncoming, target, now, setNo
         return <Field key={id} label={label}><input value={ctx[id] ?? ""} onChange={e => update(id, e.target.value)}
           placeholder={id === "timezone" ? "跟随 AstrBot" : "可选"} /></Field>
       })}
+      <div className="field full">
+        <span>{target === "llm_request" ? "收到的" : "待发送的"}消息组件</span>
+        <div className="choice-list">
+          {Object.entries(components).map(([id, name]) => {
+            const list = (ctx.components ?? "").split(",").filter(Boolean)
+            return <button type="button" className="chip" key={id} aria-pressed={list.includes(id) || (target === "outbound" && id === "Plain")}
+              disabled={target === "outbound" && id === "Plain"} onClick={() => update("components", (list.includes(id) ? list.filter(item => item !== id) : [...list, id]).join(","))}>
+              {name}
+            </button>
+          })}
+        </div>
+      </div>
       <Field label="收到的消息" full>
         <textarea rows={2} value={incoming} onChange={e => setIncoming(e.target.value)}
           placeholder={target === "llm_request" ? "默认与用户消息一致" : "触发回复的原消息"} />
@@ -101,7 +113,7 @@ function ExampleContext({ ctx, update, incoming, setIncoming, target, now, setNo
 
 export default function TestBench({ doc, selected, target, close, select, open }: Props) {
   const [scope, setScope] = useState<Scope>("current")
-  const [contexts, setContexts] = useState<Context>({ source: "llm", chat: "private" })
+  const [contexts, setContexts] = useState<Context>({ source: "llm", chat: "private", components: "Plain" })
   const [messages, setMessages] = useState<Record<Target, string>>({ outbound: "", llm_request: "" })
   const [system, setSystem] = useState("")
   const [incoming, setIncoming] = useState("")
@@ -123,13 +135,20 @@ export default function TestBench({ doc, selected, target, close, select, open }
     setError("")
   }, [doc, scope, selected?.id, target, message, incoming, system, contexts, now])
   const run = async () => {
-    if (busy || (current && !selected)) return
+    if (busy || (current && !selected) || (!current && !enabledCount)) return
+    if (!request && !message) {
+      setError("请填写一段待发送文本。纯图片消息会直接保留。")
+      return
+    }
     const runId = ++serial.current
     setBusy(true)
     setError("")
     try {
-      const context = { ...contexts, group_id: contexts.chat === "group" ? (contexts.group_id ?? "") : "",
-        incoming: incoming || (request ? message : "") }
+      const context: Context = { ...contexts, group_id: contexts.chat === "group" ? (contexts.group_id ?? "") : "",
+        incoming: incoming || (request ? message : ""), source: request ? "request" : contexts.source }
+      if (!request || message) {
+        context.components = [...new Set(["Plain", ...(contexts.components ?? "").split(",").filter(Boolean)])].join(",")
+      }
       const response = await processMessage({
         message, target, context, rules: doc, rule_ids: current && selected ? [selected.id] : undefined,
         system_prompt: system, daily_dates: counter, now: now || undefined,

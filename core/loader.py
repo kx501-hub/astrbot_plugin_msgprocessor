@@ -20,12 +20,9 @@ def load_rules_from_path(path: Path | str) -> dict[str, Any]:
     version = doc.get("schema_version", 5)
     if type(version) is not int or version > SCHEMA_VERSION:
         raise ValueError("规则文件版本无法识别，请更新插件后再打开")
-    for i, rule in enumerate(doc["rules"], 1):
-        if not isinstance(rule, dict) or not isinstance(rule.get("pipeline", []), list):
-            raise ValueError(f"第 {i} 条规则的结构不完整")
-        for j, step in enumerate(rule.get("pipeline", []), 1):
-            if not isinstance(step, dict) or not isinstance(step.get("config", {}), dict):
-                raise ValueError(f"第 {i} 条规则的动作 {j} 结构不完整")
+    validate_structure(doc)
+    for rule in doc["rules"]:
+        for step in rule.get("pipeline", []):
             if step.get("id") != "inject":
                 continue
             cfg = step.get("config", {})
@@ -42,6 +39,34 @@ def load_rules_from_path(path: Path | str) -> dict[str, Any]:
                     step["conditions"] = legacy
                 del cfg["when"]
     return {**doc, "schema_version": SCHEMA_VERSION}
+
+
+def validate_structure(doc: dict[str, Any]) -> None:
+    """Ensure incomplete drafts are still safe to open in the editor."""
+    def check_node(node: Any, depth: int = 0) -> None:
+        if not isinstance(node, dict) or depth > 6:
+            raise ValueError("条件结构不完整或嵌套过深")
+        if "items" in node:
+            if not isinstance(node["items"], list):
+                raise ValueError("条件组需要条件列表")
+            for item in node["items"]:
+                check_node(item, depth + 1)
+        elif not isinstance(node.get("field"), str) or not isinstance(node.get("op"), str):
+            raise ValueError("条件缺少字段或判断方式")
+
+    for i, rule in enumerate(doc["rules"], 1):
+        if not isinstance(rule, dict) or not isinstance(rule.get("pipeline", []), list):
+            raise ValueError(f"第 {i} 条规则的结构不完整")
+        if not isinstance(rule.get("id"), str) or not isinstance(rule.get("name", ""), str):
+            raise ValueError(f"第 {i} 条规则的名称或标识无效")
+        if "conditions" in rule:
+            check_node(rule["conditions"])
+        for j, step in enumerate(rule.get("pipeline", []), 1):
+            if (not isinstance(step, dict) or not isinstance(step.get("id"), str)
+                    or not isinstance(step.get("config", {}), dict)):
+                raise ValueError(f"第 {i} 条规则的动作 {j} 结构不完整")
+            if "conditions" in step:
+                check_node(step["conditions"])
 
 
 class RuleStore:
@@ -92,7 +117,8 @@ class RuleStore:
 
     def save(self, doc: dict[str, Any], revision: str | None) -> str:
         """Validate, reject a stale edit and replace the document atomically."""
-        validate_rules(doc)
+        validate_structure(doc)
+        validate_rules(doc, allow_drafts=True)
         if revision is not None and revision != self.revision():
             raise FileExistsError("规则已在其他页面或文件中修改，请保留当前草稿并重新加载")
         temporary = self.path.with_suffix(".json.tmp")

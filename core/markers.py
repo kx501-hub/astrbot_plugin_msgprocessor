@@ -2,7 +2,6 @@
 """标记处理：字面量标记，供 marker 模块与 locate(marker) 共用。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
 _BACKSLASH_PLACEHOLDER = "\x00"
@@ -14,33 +13,11 @@ def unescape_config_literal(s: str) -> str:
     return out.replace(_BACKSLASH_PLACEHOLDER, "\\")
 
 
-@dataclass(frozen=True)
-class MarkerSpan:
-    start: int
-    end: int
-
-
 def parse_literal(cfg: dict[str, Any]) -> str:
     literal_raw = cfg.get("literal")
     if not isinstance(literal_raw, str):
         return ""
     return unescape_config_literal(literal_raw)
-
-
-def scan_literal_spans(text: str, cfg: dict[str, Any]) -> list[MarkerSpan]:
-    """扫描文本中所有字面量标记出现位置。"""
-    literal = parse_literal(cfg)
-    if not literal or not text:
-        return []
-    spans: list[MarkerSpan] = []
-    pos = 0
-    while pos <= len(text):
-        idx = text.find(literal, pos)
-        if idx < 0:
-            break
-        spans.append(MarkerSpan(idx, idx + len(literal)))
-        pos = idx + max(1, len(literal))
-    return spans
 
 
 def has_literal_marker(text: str, cfg: dict[str, Any]) -> bool:

@@ -9,7 +9,8 @@ from typing import Any
 
 from .conditions import evaluate
 from .context import MessageContext, explain, render_template, selected_rules
-from .models import ProcessEffect, ProcessingContext
+from .models import ProcessEffect, ProcessingContext, ProcessSegment
+from .steps import Execution, MAX_OUTPUT, offline, sections, transform_range
 from .modules import BUILTIN_MODULES, TEXT_MODULES
 from .rules import SCHEMA_VERSION, injection_conditions, validate_rules
 
@@ -86,13 +87,46 @@ def process_request(
     result.date = values["date"]
     rules = selected_rules(doc, "llm_request", rule_ids)
     legacy_order = doc.get("schema_version", 6) < SCHEMA_VERSION
-    deferred: list[tuple[dict[str, Any], list[tuple[int, dict[str, Any]]]]] = []
+    deferred: list[tuple[dict[str, Any], list[dict[str, Any]]]] = []
 
-    def run_steps(rule: dict[str, Any], steps: list[tuple[int, dict[str, Any]]]) -> bool:
+    def run_steps(rule: dict[str, Any], steps: list[dict[str, Any]]) -> bool:
         rid = rule["id"]
-        for index, step in steps:
+        for scope, actions in sections(steps):
+            values.update(prompt=result.prompt, system_prompt=result.system_prompt)
+            if scope:
+                label = scope["label"]
+                if not scope.get("enabled", True):
+                    explain(effects, "skip", rid, "范围已停用", label)
+                    continue
+                target = scope.get("config", {}).get("field", "prompt")
+                current = values[target]
+                passed, reason = evaluate(scope.get("conditions"), current, values)
+                if not passed:
+                    explain(effects, "skip", rid, reason, label)
+                    continue
+                if scope["id"] == "locate":
+                    run = Execution(values, {}, False, effects)
+                    branches = offline(transform_range(ProcessSegment(current), scope, actions, rule, run))
+                    branch = branches[0]
+                    text = branch.segment.text
+                    if text != current:
+                        setattr(result, target, text)
+                        result.blocks.append({
+                            "rule_id": rid, "step": label, "module": "locate", "position": target,
+                            "priority": rule.get("priority", 0), "before_len": len(current), "text_len": len(text),
+                        })
+                    if branch.halted:
+                        return True
+                    continue
+            if run_global(rule, actions):
+                return True
+        return False
+
+    def run_global(rule: dict[str, Any], actions: list[dict[str, Any]]) -> bool:
+        rid = rule["id"]
+        for step in actions:
             mid = step["id"]
-            label = step.get("label") or f"s{index}"
+            label = step["label"]
             cfg = step.get("config", {})
             if not step.get("enabled", True):
                 explain(effects, "skip", rid, "动作已停用", label)
@@ -135,6 +169,9 @@ def process_request(
             elif mid in TEXT_MODULES:
                 ctx = ProcessingContext(current, rid, {"values": values})
                 text = BUILTIN_MODULES[mid](current, cfg, ctx, None).text
+                if len(text) > MAX_OUTPUT:
+                    explain(effects, "skip", rid, "输出过长，保留原文", label)
+                    continue
                 if text == current:
                     explain(effects, "same", rid, "文本无变化", label)
                     continue
@@ -166,11 +203,14 @@ def process_request(
         explain(effects, "match", rid, "满足生效条件")
         now_steps, later = [], []
         for index, step in enumerate(rule.get("pipeline", []), 1):
+            if not step.get("label"):
+                step = {**step, "label": f"s{index}"}
             if (rule.get("defer_daily", legacy_order) and step.get("id") == "inject"
                     and step.get("config", {}).get("schedule") == "daily"):
-                later.append((index, step))
+                later.append(step)
+                now_steps.append({"id": "whole", "label": step["label"]})
             else:
-                now_steps.append((index, step))
+                now_steps.append(step)
         halted = run_steps(rule, now_steps)
         if later and not halted:
             deferred.append((rule, later))
