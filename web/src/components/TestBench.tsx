@@ -1,163 +1,184 @@
-import { useState } from "react";
-import { processMessage } from "../api";
-import { UI } from "../i18n-ui";
-import type { ProcessResponseWire, RulesDocumentUI, TestScope, RuleTarget } from "../types";
+import { useEffect, useRef, useState } from "react"
+import {
+  Check, ChevronDown, CircleDashed, FlaskConical, Play, RotateCcw, Settings2,
+  TriangleAlert, X,
+} from "lucide-react"
+import { errorMessage, processMessage, standalone } from "../api"
+import { actionName } from "../catalog"
+import { chats, sources, titleOf } from "../types"
+import type { Preview, Rule, RulesDocument, Target } from "../types"
+import { Field, IconButton, Select } from "./Controls"
 
-function MessageCard({ index, text }: { index: number; text: string }) {
-  return (
-    <article className="message-card">
-      <header className="message-card__head">
-        <span className="message-card__index">{UI.testMessageIndex(index)}</span>
-      </header>
-      <pre className="message-card__body">{text || UI.testMessageEmpty}</pre>
-    </article>
-  );
+type Scope = "all" | "current"
+type Context = Record<string, string>
+interface Props {
+  doc: RulesDocument
+  selected?: Rule
+  target: Target
+  close: () => void
+  select: (id: string) => void
+  open: boolean
 }
 
-function ProcessOutputPanel({ result }: { result: ProcessResponseWire | null }) {
-  if (!result) {
-    return <p className="muted test-output-empty">{UI.testOutputPlaceholder}</p>;
-  }
-
-  if (result.request) {
-    return <div className="message-card-list">
-      <strong>System</strong><pre className="message-card__body">{result.request.system_prompt || "（空）"}</pre>
-      <strong>用户消息</strong><pre className="message-card__body">{result.request.prompt || "（空）"}</pre>
-      {result.request.parts.map((part, index) => <div key={index}>
-        <strong>附加内容{part.ephemeral ? "（仅本轮）" : "（保存到历史）"}</strong>
-        <pre className="message-card__body">{part.text}</pre>
-      </div>)}
-      <p className="muted">{result.request.blocks.length ? `生效步骤：${result.request.blocks.map((block) => `${block.rule_id}/${block.step}`).join("、")}` : "本轮没有注入步骤生效"}</p>
-    </div>;
-  }
-
-  if (result.dropped || result.segments.length === 0) {
-    return <p className="test-output-drop">{UI.testOutputDropped}</p>;
-  }
-
-  if (result.unchanged) {
-    return <p className="muted test-output-unchanged">{UI.testOutputUnchanged}</p>;
-  }
-
-  return (
-    <div className="message-card-list">
-      {result.segments.map((seg, i) => (
-        <MessageCard key={i} index={i + 1} text={seg.text} />
-      ))}
-    </div>
-  );
+function TextResult({ title, text }: { title: string; text: string }) {
+  return <div className="result-text"><strong>{title}</strong><pre>{text || "（空）"}</pre></div>
 }
 
-export function TestBench({
-  target,
-  doc,
-  selectedRuleId,
-}: {
-  target: RuleTarget;
-  doc: RulesDocumentUI;
-  selectedRuleId: string;
+function Results({ result, rules, select }: {
+  result: Preview; rules: Rule[]; select: (id: string) => void
 }) {
-  const [testInput, setTestInput] = useState("【示例】你好 world 其它内容 /echo test");
-  const [testResult, setTestResult] = useState<ProcessResponseWire | null>(null);
-  const [testError, setTestError] = useState<string | null>(null);
-  const [testBusy, setTestBusy] = useState(false);
-  const [testScope, setTestScope] = useState<TestScope>("all");
-  const [systemPrompt, setSystemPrompt] = useState("");
-  const [context, setContext] = useState<Record<string, string>>({ user_id: "12345", user_nickname: "测试用户", group_id: "", session_id: "preview", timezone: "Asia/Shanghai" });
-  const [dailyDates, setDailyDates] = useState<Record<string, string>>({});
+  const request = result.request
+  const matched = new Set(result.effects.filter(e => e.kind === "match").map(e => e.rule_id))
+  const external = result.effects.some(e => e.kind === "external")
+  return <div className="results" aria-live="polite">
+    <div className="results-head">
+      <h3>运行结果</h3><span className={`state-badge ${result.dropped ? "blocked" : ""}`}>
+        {result.dropped ? "已拦截" : result.unchanged ? "无变化" : request ? "已改写" : `${result.segments.length} 段消息`}
+      </span>
+    </div>
+    {external && <div className="notice"><TriangleAlert />已跳过外部调用，后续动作按原文继续。</div>}
+    {request ? <>
+      <TextResult title="用户消息" text={request.prompt} />
+      <TextResult title="系统提示词" text={request.system_prompt} />
+      {request.parts.map((part, i) => <TextResult key={i} text={part.text}
+        title={`附加内容 ${i + 1}${part.ephemeral ? " · 仅本轮" : ""}`} />)}
+    </> : result.dropped ? <p className="hint">当前文本不会发送。</p>
+      : result.segments.map((segment, i) => <TextResult key={i} text={segment.text}
+        title={result.segments.length > 1 ? `第 ${i + 1} 段` : "发送内容"} />)}
+    <div className="results-head trace-title"><h3>执行过程</h3><small>命中 {matched.size} 条规则</small></div>
+    {!result.effects.length && <p className="hint">当前范围内没有可运行的规则。</p>}
+    <ol className="trace">
+      {result.effects.map((effect, index) => {
+        const rule = rules.find(r => r.id === effect.rule_id)
+        const stepIndex = rule?.pipeline.findIndex(s => s.label === effect.step) ?? -1
+        const step = rule?.pipeline[stepIndex]
+        const primary = !effect.step
+        const hit = ["apply", "match", "jump"].includes(effect.kind)
+        return <li className={`${primary ? "trace-rule" : ""} ${effect.kind}`} key={index}>
+          {hit ? <Check size={14} /> : <CircleDashed size={13} />}
+          <div>
+            {primary && rule && <button type="button" className="trace-link" onClick={() => select(rule.id)}>{titleOf(rule)}</button>}
+            <p>{step && <b>{stepIndex + 1}. {actionName(step.id)} · </b>}{effect.detail}</p>
+          </div>
+        </li>
+      })}
+    </ol>
+  </div>
+}
 
-  const runTest = async () => {
-    setTestBusy(true);
-    setTestError(null);
+function ExampleContext({ ctx, update, incoming, setIncoming, target, now, setNow }: {
+  ctx: Context; update: (name: string, value: string) => void; incoming: string; setIncoming: (v: string) => void
+  target: Target; now: string; setNow: (v: string) => void
+}) {
+  const inputs = {
+    user_id: "用户 ID", user_nickname: "用户昵称", group_id: "群 ID", session_id: "会话 ID", platform: "平台",
+    platform_id: "平台实例", self_id: "机器人 ID", umo: "会话标识", conversation_id: "对话 ID", timezone: "时区",
+  }
+  return <details className="context-box">
+    <summary><Settings2 size={15} />模拟会话 <ChevronDown size={14} className="chevron" /></summary>
+    <div className="form-grid">
+      <Field label="会话类型">
+        <Select label="会话类型" options={chats} value={ctx.chat} onChange={v => update("chat", v)} />
+      </Field>
+      {target === "outbound" && <Field label="消息来源">
+        <Select label="消息来源" options={sources} value={ctx.source} onChange={v => update("source", v)} />
+      </Field>}
+      {Object.entries(inputs).map(([id, label]) => {
+        if ((id === "group_id" && ctx.chat !== "group") || (id === "conversation_id" && target === "outbound")) return null
+        return <Field key={id} label={label}><input value={ctx[id] ?? ""} onChange={e => update(id, e.target.value)}
+          placeholder={id === "timezone" ? "跟随 AstrBot" : "可选"} /></Field>
+      })}
+      <Field label="收到的消息" full>
+        <textarea rows={2} value={incoming} onChange={e => setIncoming(e.target.value)}
+          placeholder={target === "llm_request" ? "默认与用户消息一致" : "触发回复的原消息"} />
+      </Field>
+      <Field label="模拟日期和时间" full hint="留空使用当前时间。所填时间使用上方时区。">
+        <input type="datetime-local" value={now} onChange={e => setNow(e.target.value)} />
+      </Field>
+    </div>
+  </details>
+}
+
+export default function TestBench({ doc, selected, target, close, select, open }: Props) {
+  const [scope, setScope] = useState<Scope>("current")
+  const [contexts, setContexts] = useState<Context>({ source: "llm", chat: "private" })
+  const [messages, setMessages] = useState<Record<Target, string>>({ outbound: "", llm_request: "" })
+  const [system, setSystem] = useState("")
+  const [incoming, setIncoming] = useState("")
+  const [now, setNow] = useState("")
+  const [counter, setCounter] = useState<Record<string, string>>({})
+  const [result, setResult] = useState<Preview>()
+  const [error, setError] = useState("")
+  const [busy, setBusy] = useState(false)
+  const serial = useRef(0)
+  const request = target === "llm_request"
+  const message = messages[target]
+  const current = scope === "current"
+  const enabledCount = doc.rules.filter(r => r.target === target && r.enabled).length
+  const resultRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    serial.current++
+    setResult(undefined)
+    setBusy(false)
+    setError("")
+  }, [doc, scope, selected?.id, target, message, incoming, system, contexts, now])
+  const run = async () => {
+    if (busy || (current && !selected)) return
+    const runId = ++serial.current
+    setBusy(true)
+    setError("")
     try {
-      const result = await processMessage(testInput, doc, {
-        target, systemPrompt, context, dailyDates,
-        scope: testScope,
-        selectedRuleId: testScope === "selected" ? selectedRuleId : undefined,
-      });
-      setTestResult(result);
-      if (result.request) setDailyDates(result.request.daily_dates);
-    } catch (e) {
-      setTestError(e instanceof Error ? e.message : String(e));
-      setTestResult(null);
+      const context = { ...contexts, group_id: contexts.chat === "group" ? (contexts.group_id ?? "") : "",
+        incoming: incoming || (request ? message : "") }
+      const response = await processMessage({
+        message, target, context, rules: doc, rule_ids: current && selected ? [selected.id] : undefined,
+        system_prompt: system, daily_dates: counter, now: now || undefined,
+      })
+      if (serial.current !== runId) return
+      setResult(response)
+      if (response.request) setCounter(response.request.daily_dates)
+      requestAnimationFrame(() => resultRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" }))
+    } catch (error) {
+      if (serial.current === runId) {
+        setResult(undefined)
+        setError(errorMessage(error))
+      }
     } finally {
-      setTestBusy(false);
+      if (serial.current === runId) setBusy(false)
     }
-  };
-
-  return (
-    <section className="card test-bench section-card">
-      <details className="test-bench-details">
-        <summary className="test-bench-summary" aria-label={UI.testExpand}>
-          <h2 id="test-title">{UI.testSection}</h2>
-          <span className="test-bench-chevron" aria-hidden>
-            ▸
-          </span>
-        </summary>
-        <div className="test-bench-body">
-          <p className="muted section-desc">{target === "llm_request" ? "预览当前 LLM 请求规则，无需保存；每日计次只保留在测试区，不影响真实会话。连续执行可模拟同日下一轮请求。" : UI.testHint}</p>
-          {target === "llm_request" && <div className="stack">
-            <label className="field-stack"><span className="label-text">原始 System</span>
-              <textarea rows={2} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
-            </label>
-            <div className="pipeline-config-grid">
-              {([['user_id', '用户 ID'], ['user_nickname', '用户名'], ['group_id', '群 ID（留空为私聊）'], ['session_id', '测试会话'], ['timezone', '时区']] as const).map(([key, title]) => (
-                <label className="field-stack" key={key}><span className="label-text">{title}</span>
-                  <input value={context[key] ?? ''} onChange={(e) => setContext({ ...context, [key]: e.target.value })} />
-                </label>
-              ))}
-            </div>
-            <button type="button" className="btn" onClick={() => { setDailyDates({}); setTestResult(null); }}>重置测试计次</button>
-          </div>}
-          <div className="test-bench-toolbar">
-            <fieldset className="test-scope-fieldset">
-              <legend className="test-scope-legend">{UI.testScopeLabel}</legend>
-              <label className="field-inline-check">
-                <input
-                  type="radio"
-                  name="test-scope"
-                  checked={testScope === "all"}
-                  onChange={() => setTestScope("all")}
-                />
-                <span>当前分类的全部已启用规则</span>
-              </label>
-              <label className="field-inline-check">
-                <input
-                  type="radio"
-                  name="test-scope"
-                  checked={testScope === "selected"}
-                  onChange={() => setTestScope("selected")}
-                />
-                <span>{UI.testScopeSelected}</span>
-              </label>
-            </fieldset>
-          </div>
-          <div className="test-bench-grid">
-            <label className="field field--test">
-              <span className="field-label">{UI.input}</span>
-              <textarea
-                rows={4}
-                value={testInput}
-                onChange={(e) => setTestInput(e.target.value)}
-                spellCheck={false}
-                placeholder={UI.testInputPlaceholder}
-              />
-            </label>
-            <div className="field field--test test-output-field">
-              <span className="field-label">{UI.output}</span>
-              <div className="test-output-panel">
-                <ProcessOutputPanel result={testResult} />
-              </div>
-            </div>
-            <div className="test-actions">
-              <button type="button" className="btn btn-primary" disabled={testBusy} onClick={() => void runTest()}>
-                {testBusy ? UI.running : UI.run}
-              </button>
-              {testError ? <span className="error">{testError}</span> : null}
-            </div>
-          </div>
-        </div>
-      </details>
-    </section>
-  );
+  }
+  return <aside className={`bench ${open ? "bench-open" : ""}`} aria-label="试运行">
+    <div className="bench-head">
+      <h2><FlaskConical />试运行</h2>
+      <IconButton label="关闭试运行" onClick={close}><X size={17} /></IconButton>
+    </div>
+    <div className="bench-scroll">
+      <div className="segmented scope-tabs">
+        <button aria-pressed={current} onClick={() => setScope("current")}>当前规则</button>
+        <button aria-pressed={!current} onClick={() => setScope("all")}>全部启用 ({enabledCount})</button>
+      </div>
+      <small className="scope-note">{current ? selected?.enabled ? "使用未保存的改动" : "临时运行当前规则，不会将它启用"
+        : "按优先级运行当前分类的已启用规则"}</small>
+      <Field label={request ? "用户消息" : "待发送消息"}>
+        <textarea className="test-input" rows={5} value={message} placeholder={request ? "模拟发给模型的消息…" : "粘贴一段输出，查看会如何发送…"}
+          onKeyDown={e => {
+            if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !standalone && !busy) void run()
+          }}
+          onChange={e => setMessages({ ...messages, [target]: e.target.value })} />
+      </Field>
+      {request && <Field label="系统提示词"><textarea rows={3} placeholder="可选"
+        value={system} onChange={e => setSystem(e.target.value)} /></Field>}
+      <ExampleContext ctx={contexts} update={(id, v) => setContexts({ ...contexts, [id]: v })}
+        incoming={incoming} setIncoming={setIncoming} target={target} now={now} setNow={setNow} />
+      <button className="btn primary run" disabled={standalone || busy || (current ? !selected : !enabledCount)}
+        onClick={run}><Play size={15} />{busy ? "运行中…" : "运行预览"}</button>
+      <small className="bench-info">{standalone ? "本地设计模式，请在 AstrBot 内试运行。" : "不会发送消息、调用外部服务或修改实际计次。"}</small>
+      {request && Object.keys(counter).length > 0 && <button className="text-btn subtle reset" onClick={() => {
+        setCounter({}); setResult(undefined)
+      }}><RotateCcw />重置预览计次</button>}
+      {error && <div className="notice error" role="alert">{error}</div>}
+      <div ref={resultRef} />
+      {result && <Results result={result} rules={doc.rules} select={select} />}
+    </div>
+  </aside>
 }

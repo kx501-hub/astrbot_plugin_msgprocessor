@@ -1,295 +1,123 @@
 {
-  "schema_version": 5,
+  "schema_version": 7,
   "rules": [
     {
-      "id": "inside_brackets",
-      "enabled": true,
-      "priority": 10,
-      "limits": { "max_matches": 8 },
+      "id": "clean_reply",
+      "name": "清理模型回复",
+      "target": "outbound",
+      "enabled": false,
+      "priority": 80,
+      "conditions": {
+        "mode": "all",
+        "items": [
+          { "field": "source", "op": "equals", "value": "llm" },
+          { "field": "text", "op": "contains", "value": "```", "negate": true }
+        ]
+      },
       "pipeline": [
-        {
-          "id": "locate",
-          "config": {
-            "matcher": {
-              "type": "anchor_slice",
-              "start": { "literal": "【", "occurrence": 0, "inclusive": false },
-              "end": { "literal": "】", "occurrence": 0, "inclusive": false }
-            },
-            "region": { "kind": "match" }
-          }
-        },
-        { "id": "prepend", "config": { "prefix": "[译]" } },
-        { "id": "append", "config": { "text": "◆" } }
+        { "id": "replace", "label": "s1", "config": { "from": "^(?:回复|答复|回答)[：:]\\s*", "to": "", "regex": true } },
+        { "id": "trim", "label": "s2", "config": { "mode": "lines" } },
+        { "id": "trim", "label": "s3", "config": { "mode": "both" } }
       ]
     },
     {
-      "id": "whole_message_prepend",
+      "id": "block_placeholder",
+      "name": "拦截未填内容",
+      "target": "outbound",
       "enabled": false,
-      "priority": 8,
-      "pipeline": [{ "id": "prepend", "config": { "prefix": "[整段]" } }]
-    },
-    {
-      "id": "llm_split_by_marker",
-      "enabled": false,
-      "priority": 9,
+      "priority": 70,
+      "conditions": {
+        "mode": "any",
+        "items": [
+          { "field": "text", "op": "contains", "value": "【待填】" },
+          { "field": "text", "op": "contains", "value": "[待补充]" }
+        ]
+      },
       "pipeline": [
-        {
-          "id": "marker",
-          "config": { "literal": "---", "action": "split", "delete_literal": true }
-        }
+        { "id": "block", "label": "s1", "config": {} }
       ]
     },
     {
-      "id": "block_stale_news",
+      "id": "split_group",
+      "name": "群聊长消息分段",
+      "target": "outbound",
       "enabled": false,
-      "priority": 12,
+      "priority": 40,
+      "conditions": {
+        "mode": "all",
+        "items": [
+          { "field": "chat", "op": "equals", "value": "group" },
+          { "field": "length", "op": "gt", "value": 300 }
+        ]
+      },
       "pipeline": [
-        {
-          "id": "guard",
-          "config": {
-            "op": "date_outside_days",
-            "days": 7,
-            "when_true": "block",
-            "when_false": "pass"
-          }
-        }
+        { "id": "split", "label": "s1", "config": { "mode": "paragraph" } },
+        { "id": "split", "label": "s2", "config": { "mode": "length", "size": 300 },
+          "conditions": { "mode": "all", "items": [{ "field": "length", "op": "gt", "value": 300 }] } }
       ]
     },
     {
-      "id": "block_stale_news_by_field",
+      "id": "tag_notice",
+      "name": "主动通知加前缀",
+      "target": "outbound",
       "enabled": false,
-      "priority": 11,
-      "limits": { "max_matches": 1 },
+      "priority": 20,
+      "conditions": { "mode": "all", "items": [{ "field": "source", "op": "equals", "value": "proactive" }] },
       "pipeline": [
-        {
-          "id": "locate",
-          "config": {
-            "matcher": {
-              "type": "regex",
-              "pattern": "发布日期[:：]\\s*(\\d{4}-\\d{2}-\\d{2})"
-            },
-            "region": { "kind": "group", "index": 1 }
-          }
-        },
-        {
-          "id": "guard",
-          "config": {
-            "op": "date_outside_days",
-            "days": 7,
-            "format": "%Y-%m-%d",
-            "when_true": "block",
-            "when_false": "pass"
-          }
-        }
+        { "id": "template", "label": "s1", "config": { "template": "【通知 · {{time}}】\n{{text}}" } }
       ]
     },
     {
-      "id": "block_high_cvss",
+      "id": "inject_time",
+      "name": "注入当前时间",
+      "target": "llm_request",
       "enabled": false,
-      "priority": 10,
-      "limits": { "max_matches": 1 },
+      "priority": 80,
       "pipeline": [
-        {
-          "id": "locate",
-          "config": {
-            "matcher": {
-              "type": "regex",
-              "pattern": "CVSS[:：]\\s*([0-9.]+)"
-            },
-            "region": { "kind": "group", "index": 1 }
-          }
-        },
-        {
-          "id": "guard",
-          "config": {
-            "op": "number_gte",
-            "value": 9,
-            "when_true": "block",
-            "when_false": "pass"
-          }
-        }
+        { "id": "inject", "label": "s1", "config": {
+          "position": "system_end", "schedule": "always", "template": "当前时间为 {{datetime}}，{{weekday}}。"
+        } }
       ]
     },
     {
-      "id": "goto_date_branch",
+      "id": "group_context",
+      "name": "补充群聊发言人",
+      "target": "llm_request",
       "enabled": false,
-      "priority": 11,
+      "priority": 60,
+      "conditions": { "mode": "all", "items": [{ "field": "chat", "op": "equals", "value": "group" }] },
       "pipeline": [
-        {
-          "id": "guard",
-          "label": "s1",
-          "config": {
-            "op": "date_outside_days",
-            "days": 7,
-            "format": "%Y-%m-%d",
-            "when_true": "goto",
-            "when_true_goto": "s4",
-            "when_false": "goto",
-            "when_false_goto": "s2"
-          }
-        },
-        {
-          "id": "prepend",
-          "label": "s2",
-          "config": { "prefix": "[新] " }
-        },
-        {
-          "id": "guard",
-          "label": "s3",
-          "config": {
-            "op": "number_gte",
-            "value": 0,
-            "when_true": "halt",
-            "when_false": "halt"
-          }
-        },
-        {
-          "id": "prepend",
-          "label": "s4",
-          "config": { "prefix": "[旧] " }
-        }
+        { "id": "inject", "label": "s1", "config": {
+          "position": "message_replace", "schedule": "always",
+          "template": "<msg user=\"{{user}}\" id=\"{{id}}\">{{content}}</msg>"
+        } }
       ]
     },
     {
-      "id": "simple_prefix",
-      "enabled": true,
-      "priority": 5,
+      "id": "daily_context",
+      "name": "每日首次对话提醒",
+      "target": "llm_request",
+      "enabled": false,
+      "priority": 40,
       "pipeline": [
-        {
-          "id": "locate",
-          "config": {
-            "matcher": {
-              "type": "simple",
-              "op": "startswith",
-              "value": "/echo ",
-              "ignore_case": false
-            },
-            "region": { "kind": "match" }
-          }
-        },
-        { "id": "replace", "config": { "from": "/echo ", "to": "ECHO:" } }
+        { "id": "inject", "label": "s1", "config": {
+          "position": "message_end", "schedule": "daily", "ephemeral": true,
+          "template": "今天是 {{date}}，这是今天在本对话中的第一次交流。"
+        } }
       ]
     },
     {
-      "id": "simple_prepend_whole_message",
+      "id": "rewrite_request",
+      "name": "按指令切换简洁回答",
+      "target": "llm_request",
       "enabled": false,
-      "priority": 1,
-      "pipeline": [{ "id": "prepend", "config": { "prefix": "[tag] " } }]
-    },
-    {
-      "id": "block_unresolved_marker",
-      "enabled": false,
-      "priority": 15,
+      "priority": 20,
+      "conditions": { "mode": "all", "items": [{ "field": "original", "op": "startswith", "value": "/简短 " }] },
       "pipeline": [
-        {
-          "id": "marker",
-          "config": { "literal": "【待填】", "action": "block" }
-        }
-      ]
-    },
-    {
-      "id": "replace_marker_fallback",
-      "enabled": false,
-      "priority": 6,
-      "pipeline": [
-        {
-          "id": "marker",
-          "config": {
-            "literal": "【待填】",
-            "action": "replace",
-            "replacement": "（待填）"
-          }
-        }
-      ]
-    },
-    {
-      "id": "review_chat_blanklines",
-      "enabled": false,
-      "priority": 1,
-      "pipeline": [
-        {
-          "id": "guard",
-          "config": {
-            "op": "regex_search",
-            "pattern": "\\n\\s*\\n",
-            "when_true": "goto",
-            "when_true_goto": "fix",
-            "when_false": "pass"
-          }
-        },
-        {
-          "id": "review_llm",
-          "label": "fix",
-          "config": {
-            "prompt": "以下是即将发到聊天平台的回复。若含连续空行：\n- 若是文章/长文排版，保持原样\n- 若是日常闲聊且应分多条发送，用单独一行的 --- 分隔各段，去掉多余空行\n只输出修正后正文。\n\n{{text}}"
-          }
-        },
-        {
-          "id": "marker",
-          "config": {
-            "literal": "---",
-            "action": "split",
-            "delete_literal": true
-          }
-        }
-      ]
-    },
-    {
-      "id": "render_image_example",
-      "enabled": false,
-      "priority": 1,
-      "pipeline": [
-        {
-          "id": "guard",
-          "config": {
-            "op": "regex_search",
-            "pattern": "^/render\\s",
-            "when_true": "goto",
-            "when_true_goto": "render",
-            "when_false": "pass"
-          }
-        },
-        {
-          "id": "replace",
-          "config": {
-            "from": "^/render\\s*",
-            "to": "",
-            "regex": true
-          }
-        },
-        {
-          "id": "render_image",
-          "label": "render",
-          "config": {
-            "method": "POST",
-            "url": "https://example.com/render",
-            "body_json": "{\"text\":\"{{text}}\"}",
-            "timeout_s": 15
-          }
-        }
-      ]
-    },
-    {
-      "id": "strip_marker_in_brackets",
-      "enabled": false,
-      "priority": 7,
-      "limits": { "max_matches": 8 },
-      "pipeline": [
-        {
-          "id": "locate",
-          "config": {
-            "matcher": {
-              "type": "anchor_slice",
-              "start": { "literal": "【", "occurrence": 0, "inclusive": false },
-              "end": { "literal": "】", "occurrence": 0, "inclusive": false }
-            },
-            "region": { "kind": "match" }
-          }
-        },
-        {
-          "id": "marker",
-          "config": { "literal": "[待填]", "action": "delete" }
-        }
+        { "id": "replace", "label": "s1", "config": { "field": "prompt", "from": "/简短 ", "to": "", "count": 1 } },
+        { "id": "inject", "label": "s2", "config": {
+          "position": "system_end", "schedule": "always", "template": "请在三句话内回答用户的问题，直接给出结论。"
+        } }
       ]
     }
   ]

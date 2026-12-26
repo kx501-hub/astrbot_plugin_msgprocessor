@@ -1,49 +1,52 @@
-import type { ProcessResponseWire, RulesDocumentUI, RulesDocumentWire, TestScope, RuleTarget } from "./types";
-import { uiToWire } from "./types";
+import samples from "../../sample_rules.json"
+import { normalize } from "./types"
+import type { Preview, RulesDocument, Target } from "./types"
 
 interface PluginPageBridge {
-  ready(): Promise<unknown>;
-  apiGet<T>(endpoint: string): Promise<T>;
-  apiPost<T>(endpoint: string, body: unknown): Promise<T>;
+  ready(): Promise<unknown>
+  apiGet<T>(endpoint: string): Promise<T>
+  apiPost<T>(endpoint: string, body: unknown): Promise<T>
 }
 
 declare global {
   interface Window {
-    AstrBotPluginPage?: PluginPageBridge;
+    AstrBotPluginPage?: PluginPageBridge
   }
 }
 
-async function getBridge(): Promise<PluginPageBridge> {
-  const bridge = window.AstrBotPluginPage;
-  if (!bridge) throw new Error("请从 AstrBot 插件详情页打开 MsgProcessor 配置页。");
-  await bridge.ready();
-  return bridge;
+export const templates = normalize(samples as RulesDocument).rules
+export const standalone = import.meta.env.DEV && !window.AstrBotPluginPage
+
+async function bridge(): Promise<PluginPageBridge> {
+  const page = window.AstrBotPluginPage
+  if (!page) throw new Error("请从 AstrBot 插件详情页打开规则配置。")
+  await page.ready()
+  return page
 }
 
-export async function fetchRules(): Promise<RulesDocumentWire> {
-  return (await getBridge()).apiGet<RulesDocumentWire>("rules");
+export async function fetchRules() {
+  if (standalone) return normalize(structuredClone(samples) as RulesDocument)
+  const doc = await (await bridge()).apiGet<RulesDocument>("rules")
+  return normalize(doc)
 }
 
-export async function saveRules(doc: RulesDocumentUI): Promise<{ saved: string }> {
-  return (await getBridge()).apiPost<{ saved: string }>("rules/save", uiToWire(doc));
+export async function saveRules(doc: RulesDocument) {
+  return (await bridge()).apiPost<{ revision: string }>("rules/save", doc)
 }
 
-export async function processMessage(
-  message: string,
-  doc: RulesDocumentUI,
-  options?: { scope?: TestScope; selectedRuleId?: string; target?: RuleTarget; systemPrompt?: string; context?: Record<string, string>; dailyDates?: Record<string, string> },
-): Promise<ProcessResponseWire> {
-  const rules = uiToWire(doc);
-  const scope = options?.scope ?? "all";
-  const ruleIds =
-    scope === "selected" && options?.selectedRuleId?.trim()
-      ? [options.selectedRuleId.trim()]
-      : undefined;
-  return (await getBridge()).apiPost<ProcessResponseWire>("process", {
-    message, rules, rule_ids: ruleIds,
-    target: options?.target ?? "outbound",
-    system_prompt: options?.systemPrompt ?? "",
-    context: options?.context ?? {},
-    daily_dates: options?.dailyDates ?? {},
-  });
+export async function processMessage(input: {
+  message: string
+  rules: RulesDocument
+  rule_ids?: string[]
+  target: Target
+  system_prompt: string
+  context: Record<string, string>
+  daily_dates: Record<string, string>
+  now?: string
+}) {
+  return (await bridge()).apiPost<Preview>("process", input)
+}
+
+export function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
 }

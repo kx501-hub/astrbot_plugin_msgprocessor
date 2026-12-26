@@ -1,190 +1,141 @@
-export type SimpleOp = "equals" | "contains" | "startswith" | "endswith";
-export type RuleTarget = "outbound" | "llm_request";
+export type Target = "outbound" | "llm_request"
+export type Config = Record<string, unknown>
 
-export interface WindowAnchor {
-  literal: string;
-  occurrence: number;
-  inclusive: boolean;
+export interface Predicate {
+  field: string
+  op: string
+  value?: string | string[] | number
+  negate?: boolean
+  ignore_case?: boolean
+  regex_flags?: string | string[]
+  count?: string
+  regex?: string
 }
 
-export interface PipelineStepWire {
-  id: string;
-  label?: string;
-  config: Record<string, unknown>;
+export interface Group {
+  mode: "all" | "any"
+  negate?: boolean
+  items: Condition[]
 }
 
-/** 磁盘 rules.json（schema_version 5） */
-export interface RuleWire {
-  target?: RuleTarget;
-  id: string;
-  enabled: boolean;
-  priority: number;
-  limits?: { max_matches?: number; max_message_length?: number };
-  pipeline?: PipelineStepWire[];
+export type Condition = Predicate | Group
+
+export interface Step {
+  id: string
+  label: string
+  enabled?: boolean
+  config: Config
+  conditions?: Condition
 }
 
-export interface RulesDocumentWire {
-  schema_version: number;
-  rules: RuleWire[];
+export interface Rule {
+  id: string
+  name?: string
+  target: Target
+  enabled: boolean
+  priority: number
+  stop?: boolean
+  defer_daily?: boolean
+  limits?: { max_matches?: number; max_message_length?: number }
+  conditions?: Condition
+  pipeline: Step[]
 }
 
-export interface PipelineStepUI extends PipelineStepWire {
-  _key: string;
+export interface RulesDocument {
+  schema_version: number
+  revision?: string
+  warning?: string
+  rules: Rule[]
 }
 
-export interface RuleUI {
-  target: RuleTarget;
-  id: string;
-  enabled: boolean;
-  priority: number;
-  limits?: { max_matches?: number; max_message_length?: number };
-  pipeline: PipelineStepUI[];
-}
-
-export interface RulesDocumentUI {
-  schema_version: number;
-  rules: RuleUI[];
-}
-
-export interface ProcessSegmentWire {
-  type: "plain";
-  text: string;
-}
-
-export interface ProcessEffectWire {
-  kind: string;
-  rule_id?: string;
-  detail?: string;
-}
-
-export interface ProcessResponseWire {
+export interface Preview {
+  unchanged: boolean
+  dropped: boolean
+  segments: { type: string; text: string }[]
+  effects: { kind: string; rule_id: string; detail: string; step?: string }[]
   request?: {
-    prompt: string;
-    system_prompt: string;
-    parts: { text: string; ephemeral: boolean }[];
-    blocks: { rule_id: string; step: string; text: string }[];
-    daily_dates: Record<string, string>;
-  };
-  schema_version: number;
-  input: string;
-  segments: ProcessSegmentWire[];
-  effects: ProcessEffectWire[];
-  unchanged: boolean;
-  dropped?: boolean;
-  output: string | string[] | null;
-}
-
-export type TestScope = "all" | "selected";
-
-export function newKey(): string {
-  return globalThis.crypto?.randomUUID?.() ?? `k_${Math.random().toString(36).slice(2)}`;
-}
-
-export function autoStepLabel(index: number): string {
-  return `s${index + 1}`;
-}
-
-/** 按当前顺序生成 s1、s2…，并 remap guard 的 goto 目标。 */
-export function normalizePipelineLabels(pipeline: PipelineStepUI[]): PipelineStepUI[] {
-  if (pipeline.length === 0) {
-    return pipeline;
+    prompt: string
+    system_prompt: string
+    parts: { text: string; ephemeral: boolean }[]
+    blocks: { rule_id: string; step: string; text?: string }[]
+    daily_dates: Record<string, string>
   }
+}
 
-  const oldLabelToKey = new Map<string, string>();
-  for (const step of pipeline) {
-    const old = typeof step.label === "string" ? step.label.trim() : "";
-    if (old) {
-      oldLabelToKey.set(old, step._key);
-    }
+export const targetNames = { outbound: "消息发送", llm_request: "LLM 请求" }
+export const sources = { llm: "模型回复", reply: "其他回复", proactive: "主动发送" }
+export const chats = { private: "私聊", group: "群聊", other: "其他会话" }
+export const positions = {
+  message_start: "用户消息开头", message_end: "用户消息末尾（附加）",
+  message_replace: "替换用户消息", system_start: "系统提示词开头", system_end: "系统提示词末尾",
+}
+export const trimModes = {
+  both: "去掉首尾空白", left: "去掉开头空白", right: "去掉结尾空白",
+  lines: "连续空行合并为一行", spaces: "连续空格合并为一个",
+}
+export const splitModes = { paragraph: "按空行", line: "按换行", length: "按字数", regex: "按正则表达式" }
+export const markerModes = { split: "按标记分段", block: "拦截消息段", delete: "清空当前范围", replace: "替换当前范围" }
+export const scopeIds = ["locate", "whole"]
+
+export const key = () => globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2)
+export const titleOf = (rule: Rule) => rule.name ?? rule.id
+export const asGroup = (node?: Condition): Group =>
+  node && "items" in node ? node : { mode: "all", items: node ? [node] : [] }
+export const byOrder = (a: Rule, b: Rule) =>
+  b.priority - a.priority || (a.id > b.id ? 1 : a.id < b.id ? -1 : 0)
+export function countConditions(node?: Condition): number {
+  if (!node) return 0
+  return "items" in node ? node.items.reduce((sum, item) => sum + countConditions(item), 0) : 1
+}
+
+export function normalize(doc: RulesDocument): RulesDocument {
+  return {
+    ...doc, schema_version: 7,
+    rules: doc.rules.map(rule => {
+      const pipeline = rule.pipeline ?? []
+      const labels = new Set(pipeline.map(s => s.label).filter(Boolean))
+      return {
+        ...rule,
+        enabled: rule.enabled ?? true, target: rule.target ?? "outbound", priority: Number(rule.priority) || 0,
+        pipeline: pipeline.map((step, i) => {
+          const legacy = `s${i + 1}`
+          const label = step.label || (labels.has(legacy) ? key() : legacy)
+          const config = { ...step.config }
+          if (step.id === "inject" && !config.state_id) config.state_id = step.label || legacy
+          return { ...step, label, config }
+        }),
+      }
+    }),
   }
-
-  const keyToNewLabel = new Map<string, string>();
-  pipeline.forEach((step, i) => {
-    keyToNewLabel.set(step._key, autoStepLabel(i));
-  });
-
-  return pipeline.map((step, i) => {
-    const newLabel = autoStepLabel(i);
-    if (step.id !== "guard") {
-      return step.label === newLabel ? step : { ...step, label: newLabel };
-    }
-
-    const config = { ...step.config };
-    let configChanged = false;
-    for (const gotoKey of ["when_true_goto", "when_false_goto"] as const) {
-      const target = String(config[gotoKey] ?? "").trim();
-      if (!target) {
-        continue;
-      }
-      const targetKey = oldLabelToKey.get(target);
-      const remapped = targetKey ? keyToNewLabel.get(targetKey) : undefined;
-      if (remapped && remapped !== target) {
-        config[gotoKey] = remapped;
-        configChanged = true;
-      }
-    }
-    if (!configChanged && step.label === newLabel) {
-      return step;
-    }
-    return { ...step, label: newLabel, config: configChanged ? config : step.config };
-  });
 }
 
-function pipelineWireToUI(arr: PipelineStepWire[]): PipelineStepUI[] {
-  return normalizePipelineLabels(
-    arr.map((p) => ({
-      ...p,
-      _key: newKey(),
-      label: typeof p.label === "string" ? p.label : "",
-      config: p.id === "inject"
-        ? { state_id: newKey(), ...(p.config ?? {}) }
-        : p.config && typeof p.config === "object" ? p.config : {},
-    })),
-  );
+export function copyRule(rule: Rule, name: string): Rule {
+  // Identity is scoped by rule ID, so a copy gets independent daily counters.
+  return { ...structuredClone(rule), id: `rule_${key()}`, name, enabled: false }
 }
 
-function ruleWireToUI(r: RuleWire): RuleUI {
-  const pipeline = Array.isArray(r.pipeline) ? r.pipeline : [];
-  return {
-    target: r.target ?? "outbound",
-    id: r.id,
-    enabled: r.enabled ?? true,
-    priority: Number(r.priority) || 0,
-    limits: r.limits,
-    pipeline: pipelineWireToUI(pipeline),
-  };
+export function newStep(id: string): Step {
+  const defaults: Record<string, Config> = {
+    inject: { position: "system_end", schedule: "always", template: "" },
+    replace: { from: "", to: "" }, delete: { from: "" }, template: { template: "{{text}}" },
+    prepend: { prefix: "" }, append: { text: "" }, trim: { mode: "both" },
+    marker: { literal: "---", action: "split" }, split: { mode: "paragraph" },
+    locate: { matcher: { type: "simple", op: "contains", value: "" }, region: { kind: "match" } },
+    guard: { op: "length_gt", value: 200, when_true: "pass", when_false: "halt" },
+    render_image: { method: "POST", url: "", body_json: '{\n  "text": "{{text}}"\n}', timeout_s: 15 },
+  }
+  return { id, label: key(), config: defaults[id] ?? {} }
 }
 
-export function wireToUI(doc: RulesDocumentWire): RulesDocumentUI {
-  return {
-    schema_version: Math.max(doc.schema_version, 6),
-    rules: (doc.rules ?? []).map((r) => ruleWireToUI(r)),
-  };
+export function cloneStep(step: Step): Step {
+  const next = structuredClone(step)
+  next.label = key()
+  if (step.id === "inject") next.config.state_id = next.label
+  return next
 }
 
-export function uiToWire(doc: RulesDocumentUI): RulesDocumentWire {
-  const pipeline = (p: PipelineStepUI[]) =>
-    normalizePipelineLabels(p).map(({ id, label, config }) => {
-      const wire: PipelineStepWire = {
-        id,
-        config: { ...(config && typeof config === "object" ? config : {}) },
-      };
-      const trimmed = typeof label === "string" ? label.trim() : "";
-      if (trimmed) {
-        wire.label = trimmed;
-      }
-      return wire;
-    });
-
-  return {
-    schema_version: 6,
-    rules: doc.rules.map((r) => ({
-      target: r.target,
-      id: r.id,
-      enabled: r.enabled,
-      priority: r.priority,
-      limits: r.limits,
-      pipeline: pipeline(r.pipeline),
-    })),
-  };
+export function describeRule(rule: Rule) {
+  const count = countConditions(rule.conditions)
+  const actions = rule.pipeline.filter(s => !scopeIds.includes(s.id)).length
+  return `${count ? `${count} 个条件` : "无条件"} · ${actions} 个动作`
 }
