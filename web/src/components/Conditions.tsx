@@ -138,9 +138,10 @@ interface Props {
   onChange: (condition?: Group) => void
   depth?: number
   compact?: boolean
+  emptyText?: string
 }
 
-export default function Conditions({ value, target, onChange, depth = 0, compact = false }: Props) {
+export default function Conditions({ value, target, onChange, depth = 0, compact = false, emptyText }: Props) {
   const group = asGroup(value)
   const patch = (data: Partial<Group>) => onChange({ ...group, ...data })
   const add = (item: Condition) => patch({ items: [...group.items, item] })
@@ -159,7 +160,7 @@ export default function Conditions({ value, target, onChange, depth = 0, compact
     </button>}
   </div>
   if (!group.items.length) return <div className="empty-conditions">
-    <span>{compact ? "跟随规则执行" : "所有消息都生效"}</span>{controls}
+    <span>{emptyText ?? (compact ? "跟随规则执行" : "所有消息都生效")}</span>{controls}
   </div>
   return <div className={`condition-group ${nested ? "nested" : ""}`}>
     <div className="group-header">

@@ -7,4 +7,4 @@ from .loader import load_rules_from_path
 
 __all__ = ["process_text", "process_text_async", "load_rules_from_path", "__version__"]
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"

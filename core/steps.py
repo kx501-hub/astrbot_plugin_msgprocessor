@@ -15,7 +15,7 @@ from .conditions import evaluate
 from .context import explain
 from .http_render import render_image_http
 from .matchers import iter_hits
-from .models import MatchHit, ModuleResult, ProcessEffect, ProcessingContext, ProcessSegment
+from .models import MatchHit, MergePlan, ModuleResult, ProcessEffect, ProcessingContext, ProcessSegment
 from .modules import BUILTIN_MODULES, review_llm_fallback, translate_llm_fallback
 from .rules import EXTERNAL, SCOPES
 
@@ -79,14 +79,6 @@ def _external(
     step: Step, part: Segment, ctx: ProcessingContext, hit: MatchHit | None, run: Execution,
 ) -> Generator[Awaitable[Any], Any, Segment]:
     mid, cfg, text = step["id"], step.get("config", {}), part.text
-    if mid == "mention":
-        callback = run.meta.get(mid)
-        if callable(callback) and "@" in text:
-            mentions = yield callback(text)
-            if isinstance(mentions, str):
-                return part.rewrite(mentions)
-            return Segment(text, mentions=tuple(mentions))
-        return part
     if run.budget.external_calls >= MAX_EXTERNAL_CALLS:
         return part
     if mid == "render_image":
@@ -94,7 +86,7 @@ def _external(
             return part
         run.budget.external_calls += 1
         data = yield render_image_http(text, cfg)
-        return Segment(data, "image_base64") if data else part
+        return Segment(data, "image_base64", part.merge) if data else part
     callback = run.meta.get(mid)
     if callable(callback):
         run.budget.external_calls += 1
@@ -103,21 +95,6 @@ def _external(
             return part.rewrite(value)
     fallback = translate_llm_fallback if mid == "translate_llm" else review_llm_fallback
     return part.rewrite(fallback(text, cfg))
-
-
-def _split(part: Segment, chunks: list[str]) -> list[Segment]:
-    if not part.mentions:
-        return [Segment(chunk) for chunk in chunks]
-    cursor = 0
-    output = []
-    for chunk in chunks:
-        start = part.text.find(chunk, cursor)
-        if start < 0:
-            output.append(Segment(chunk))
-            continue
-        cursor = start + len(chunk)
-        output.append(part.slice(start, cursor))
-    return output
 
 
 def _transform(
@@ -134,12 +111,30 @@ def _transform(
             step = actions[index]
             index += 1
             mid, label, cfg = step["id"], step["label"], step.get("config", {})
+            if part.type == "components" and mid not in {"merge", "halt", "noop"}:
+                explain(effects, "skip", rid, "消息没有文字，跳过文本动作", label)
+                continue
             if not step.get("enabled", True):
                 explain(effects, "skip", rid, "动作已停用", label)
                 continue
             passed, reason = evaluate(step.get("conditions"), part.text, run.values)
             if not passed:
                 explain(effects, "skip", rid, reason, label)
+                continue
+            if mid == "merge":
+                if part.merge:
+                    explain(effects, "skip", rid, "已由前面的动作合并", label)
+                    continue
+                end = cfg.get("end_conditions")
+                finish = bool(end) and evaluate(end, part.text, run.values)[0]
+                mode = cfg.get("mode", "newline")
+                plan = MergePlan(
+                    rid, label, mode, float(cfg.get("seconds", 3)), finish,
+                    blank_lines=int(cfg.get("blank_lines", 0)) if mode == "newline" else 0,
+                )
+                part = Segment(part.text, part.type, merge=plan)
+                detail = "满足结束条件，合并后立即发送" if finish else f"加入合并，最多等待 {plan.seconds:g} 秒"
+                explain(effects, "apply", rid, detail, label)
                 continue
             if mid in EXTERNAL:
                 if not run.live:
@@ -173,7 +168,10 @@ def _transform(
                     explain(effects, "skip", rid, "已达到分段上限，保留当前段", label)
                     continue
                 run.budget.extra_parts += extra
-                parts = _split(part, result.split_parts)
+                parts = [
+                    Segment(text, merge=part.merge.before_last() if part.merge and i < extra else part.merge)
+                    for i, text in enumerate(result.split_parts)
+                ]
                 pending.extend((chunk, index) for chunk in reversed(parts))
                 explain(effects, "apply", rid, f"拆为 {len(parts)} 段", label)
                 break
@@ -201,14 +199,14 @@ def transform_range(
     hits = iter_hits(part.text, cfg["matcher"], cfg.get("region"), maximum=maximum)
     output: list[Branch] = []
     buffer = StringIO()
-    mentions = []
+    merge = None
     cursor = size = count = 0
     halted = False
 
     def append(fragment: Segment) -> None:
-        nonlocal size
-        offset = buffer.tell()
-        mentions.extend(m.shift(offset) for m in fragment.mentions)
+        nonlocal size, merge
+        if fragment.merge:
+            merge = fragment.merge if merge is None else merge.combine(fragment.merge)
         buffer.write(fragment.text)
         size += len(fragment.text)
 
@@ -227,9 +225,9 @@ def transform_range(
             append(part.slice(cursor, start))
         for i, branch in enumerate(result):
             if i:
-                output.append(Branch(Segment(buffer.getvalue(), mentions=tuple(mentions)), halted=halted))
+                output.append(Branch(Segment(buffer.getvalue(), merge=merge), halted=halted))
                 buffer = StringIO()
-                mentions.clear()
+                merge = None
             append(branch.segment)
             halted = branch.halted
         if size > MAX_OUTPUT:
@@ -244,7 +242,7 @@ def transform_range(
     if count > 1:
         explain(run.effects, "info", rid, f"共匹配 {count} 处", label)
     append(part.slice(cursor, len(part.text)))
-    output.append(Branch(Segment(buffer.getvalue(), mentions=tuple(mentions)), halted=halted))
+    output.append(Branch(Segment(buffer.getvalue(), merge=merge), halted=halted))
     return output
 
 
@@ -283,6 +281,10 @@ def apply_rule(
                     output.append(branch)
                     continue
             if scope and scope["id"] == "locate":
+                if part.type == "components":
+                    explain(run.effects, "skip", rid, "消息没有可定位的文字", scope["label"])
+                    output.append(branch)
+                    continue
                 result = yield from transform_range(part, scope, actions, rule, run)
             else:
                 ctx = ProcessingContext(part.text, rid, {"values": run.values})

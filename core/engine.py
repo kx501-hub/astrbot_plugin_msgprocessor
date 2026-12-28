@@ -26,7 +26,8 @@ def _execute(
         context.variables(message, meta.get("now")), meta, live,
         None if live else result.effects, meta.get("budget") or Budget(),
     )
-    pending = [Branch(ProcessSegment(message))]
+    components_only = not message and bool(context.components) and "Plain" not in context.components.split(",")
+    pending = [Branch(ProcessSegment(message, "components" if components_only else "plain"))]
     for rule in selected_rules(doc, "outbound", rule_ids):
         if not pending or all(branch.stopped for branch in pending):
             break

@@ -175,7 +175,7 @@ export default function PipelineEditor({ rule, change }: { rule: Rule; change: (
     </div>
     {!pipeline.length && <button type="button" className="empty-action" onClick={() => setInserting(0)}>
       <ListOrdered size={21} /><strong>添加第一个动作</strong>
-      <small>{rule.target === "outbound" ? "替换、分段、提及转换或拦截" : "注入上下文、替换内容或套用模板"}</small>
+      <small>{rule.target === "outbound" ? "替换、拆分、合并或拦截消息" : "注入上下文、替换内容或套用模板"}</small>
     </button>}
     <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={({ active, over }) => {
       if (!over || active.id === over.id) return

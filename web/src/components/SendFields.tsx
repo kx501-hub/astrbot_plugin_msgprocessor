@@ -1,8 +1,10 @@
-import { markerModes, splitModes } from "../types"
+import { markerModes, mergeModes, splitModes } from "../types"
+import type { Condition } from "../types"
+import Conditions from "./Conditions"
 import { CheckField, Field, NumberField, Select } from "./Controls"
 import type { EditorProps } from "./TextFields"
 
-export default function SendFields({ step, patch }: EditorProps) {
+export default function SendFields({ step, patch, local }: EditorProps) {
   const { id, config: cfg } = step
   if (id === "split") return <>
     <Field label="分段方式">
@@ -50,7 +52,32 @@ export default function SendFields({ step, patch }: EditorProps) {
     </Field>}
     <small className="full">只渲染完整消息段，请使用可信服务。成功后发送图片并停止改写，失败则继续处理原文。</small>
   </>
-  if (id === "mention") return <p className="hint full">只在 OneBot 群聊内查找昵称和群名片。重名、查不到成员或查询失败时保留原文。建议放在改写之后。</p>
+  if (id === "merge") return <>
+    <Field label="合并方式">
+      <Select label="合并方式" options={mergeModes} value={String(cfg.mode ?? "newline")} onChange={mode => patch({ mode })} />
+    </Field>
+    <Field label="最长等待（秒）">
+      <NumberField label="最长等待（秒）" value={Number(cfg.seconds ?? 3)} min={0.1} max={300} step={0.1}
+        onChange={seconds => patch({ seconds })} />
+    </Field>
+    {(cfg.mode ?? "newline") === "newline" && <Field label="间隔空行数" full
+      hint="0 表示只换行，1 表示空一行。消息交界处原有的空行不累加，正文内的空行保留。">
+      <NumberField label="间隔空行数" value={Number(cfg.blank_lines ?? 0)} min={0} max={100} step={1}
+        onChange={blank_lines => patch({ blank_lines })} />
+    </Field>}
+    <small className="full">
+      从第一条命中消息开始计时，后续消息不延长等待。同一会话内最多合并 100 条。
+      {cfg.mode === "forward" ? "OneBot 和 Satori 每条消息各占一条转发记录，其他平台改用换行拼接。"
+        : cfg.mode === "concat" && "消息之间不添加空格或换行。"}
+      {local && "局部命中后合并整条消息段。"}
+    </small>
+    <div className="full action-conditions merge-end">
+      <strong>结束合并条件</strong>
+      <Conditions compact target="outbound" value={cfg.end_conditions as Condition | undefined}
+        emptyText="默认等到计时结束" onChange={end_conditions => patch({ end_conditions })} />
+      <small>例如「当前文本包含 [结束]」。符合条件时，连同这一条立即发出，下一条重新计时。</small>
+    </div>
+  </>
   if (id === "translate_llm" || id === "review_llm") return <>
     <Field label="提示词" full hint={"用 {{text}} 指定正文位置，留空时沿用插件配置。"}>
       <textarea rows={4} value={String(cfg.prompt ?? cfg.instruction ?? "")}

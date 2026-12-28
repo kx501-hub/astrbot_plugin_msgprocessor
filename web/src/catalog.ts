@@ -1,11 +1,11 @@
 import {
-  AlignLeft, ArrowDownToLine, ArrowRightToLine, AtSign, Ban, BetweenHorizontalStart,
+  AlignLeft, ArrowDownToLine, ArrowRightToLine, Ban, BetweenHorizontalStart,
   Braces, CaseSensitive, CircleStop, Diff, Eraser, FileImage, Highlighter, Languages,
-  ListFilter, Maximize, MessageSquareText, RemoveFormatting, Replace, Scissors, SpellCheck,
+  ListFilter, Maximize, Merge, MessageSquareText, RemoveFormatting, Replace, Scissors, SpellCheck,
 } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import type { Condition, Rule, Step, Target } from "./types"
-import { markerModes, positions, splitModes, trimModes } from "./types"
+import { countConditions, markerModes, mergeModes, positions, splitModes, trimModes } from "./types"
 
 interface Action {
   name: string
@@ -24,9 +24,9 @@ export const actions: Record<string, Action> = {
   append: { name: "添加后缀", icon: ArrowRightToLine, group: "文本", hint: "在文本后添加固定内容" },
   clear: { name: "清空内容", icon: Diff, group: "文本", hint: "清空当前操作范围内的全部文字" },
   split: { name: "拆分消息", icon: Scissors, group: "发送", hint: "按空行、换行、字数或正则分段" },
+  merge: { name: "消息合并", icon: Merge, group: "发送", hint: "延迟发送，换行拼接、首尾直连或合并转发" },
   marker: { name: "标记", icon: Highlighter, group: "发送", hint: "遇到标记时分段、拦截、清空或替换" },
   block: { name: "拦截", icon: Ban, group: "发送", hint: "不发送当前文本段，其他段继续执行" },
-  mention: { name: "提及转换", icon: AtSign, group: "发送", hint: "把 @昵称 或 @群名片 转成 QQ 群提及" },
   translate_llm: { name: "AI 翻译", icon: Languages, group: "发送", hint: "按提示词调用模型翻译文字" },
   review_llm: { name: "AI 二审", icon: SpellCheck, group: "发送", hint: "发送前调用模型检查或润色文字" },
   render_image: { name: "渲染图片", icon: FileImage, group: "发送", hint: "将整段文本交给 HTTP 服务生成图片" },
@@ -64,6 +64,11 @@ function option(opts: Record<string, string>, id: unknown) {
   return opts[String(id)] ?? ""
 }
 
+export function mergeLabel(mode: unknown, blankLines: unknown) {
+  const label = option(mergeModes, mode ?? "newline")
+  return (mode ?? "newline") === "newline" && Number(blankLines) > 0 ? `${label} · 空 ${blankLines} 行` : label
+}
+
 export function summary({ id, config: c }: Step): string {
   switch (id) {
     case "inject": return `${option(positions, c.position)} · ${c.schedule === "daily" ? "每日一次" : "每次请求"}`
@@ -79,6 +84,10 @@ export function summary({ id, config: c }: Step): string {
     }
     case "marker": return `${option(markerModes, c.action ?? "split")} · ${short(c.literal)}`
     case "split": return option(splitModes, c.mode ?? "paragraph") + (c.mode === "length" ? ` · ${c.size} 字` : "")
+    case "merge": {
+      const count = countConditions(c.end_conditions as Condition | undefined)
+      return `${mergeLabel(c.mode, c.blank_lines)} · 最多 ${c.seconds ?? 3} 秒` + (count ? ` · ${count} 个结束条件` : "")
+    }
     case "render_image": return short(c.url)
     case "guard": return `${guardNames[String(c.op ?? "")] ?? ""} ${short(c.value ?? c.at ?? c.days ?? c.pattern)}`
     case "review_llm": case "translate_llm": return short(c.prompt ?? c.instruction) || "使用插件默认提示词"

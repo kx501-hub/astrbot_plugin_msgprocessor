@@ -74,11 +74,11 @@ export function Dialog({ title, children, close, wide = false }: {
   </dialog>
 }
 
-export function NumberField({ label, value, onChange, min, placeholder, max }: {
-  label: string; value?: number; onChange: (value: number) => void; min?: number; max?: number; placeholder?: string
+export function NumberField({ label, value, onChange, min, placeholder, max, step }: {
+  label: string; value?: number; onChange: (value: number) => void; min?: number; max?: number; step?: number; placeholder?: string
 }) {
   const [empty, setEmpty] = useState(false)
-  return <input aria-label={label} type="number" min={min} max={max} placeholder={placeholder}
+  return <input aria-label={label} type="number" min={min} max={max} step={step} placeholder={placeholder}
     value={empty ? "" : value ?? ""} onBlur={() => setEmpty(false)} onChange={e => {
       setEmpty(!e.target.value)
       onChange(Number(e.target.value))

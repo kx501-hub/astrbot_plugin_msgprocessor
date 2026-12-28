@@ -2,25 +2,32 @@
 
 from __future__ import annotations
 
-import asyncio
-import re
 from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Any
 
 from astrbot.api import logger as ab_logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
-from astrbot.api.message_components import At, Image, Plain
+from astrbot.api.message_components import Image, Plain, Record
 from astrbot.api.star import Context
 from astrbot.core.platform.message_session import MessageSession
 from astrbot.core.platform.message_type import MessageType
 
 from .core.context import MessageContext
 from .core.engine import process_message_async
-from .core.models import Mention
-from .core.steps import Budget
+from .core.models import MergePlan
 from .core.outbound import parse_delay_policy, plain_char_count, send_follow_ups
+from .core.steps import Budget
+from .merging import MergeQueue
 
 _EXTRA_PENDING = "_mp_pending_batches"
+
+
+@dataclass
+class _Batch:
+    chain: list[Any] = field(default_factory=list)
+    merge: MergePlan | None = None
 
 
 def _has_content(batch: list[Any]) -> bool:
@@ -75,12 +82,13 @@ class Delivery:
         self.rules = rules
         self.metadata = metadata
         self.active = True
+        self._merges = MergeQueue()
         self._previous = vars(context).get("send_message")
         self._send = context.send_message
         self._hook = self._send_message
         context.send_message = self._hook
 
-    def close(self) -> None:
+    async def close(self) -> None:
         """Leave any wrappers installed by other plugins in place."""
         self.active = False
         if self.context.send_message is self._hook:
@@ -88,6 +96,7 @@ class Delivery:
                 del self.context.send_message
             else:
                 self.context.send_message = self._previous
+        await self._merges.close()
 
     async def _send_message(
         self, session: str | MessageSession, message_chain: MessageChain
@@ -95,11 +104,10 @@ class Delivery:
         if not self.active or not self.config.get("process_messages", True) or not message_chain.chain:
             return await self._send(session, message_chain)
         try:
-            batches = await self._split_chain(
-                message_chain.chain, self.rules(), self.metadata(proactive_umo=str(session)),
-                session=session,
-            )
             delay = parse_delay_policy(self.config)
+            batches = await self._prepare(
+                message_chain, self.rules(), self.metadata(proactive_umo=str(session)), session=session,
+            )
         except Exception:
             ab_logger.exception("MsgProcessor: could not prepare proactive message")
             return await self._send(session, message_chain)
@@ -120,10 +128,10 @@ class Delivery:
     async def decorate(self, event: AstrMessageEvent) -> None:
         """Replace the reply only after every component has been processed."""
         result = event.get_result()
-        if not self.config.get("process_messages", True) or not result or not result.chain:
+        if not self.active or not self.config.get("process_messages", True) or not result or not result.chain:
             return
         event.set_extra(_EXTRA_PENDING, None)
-        batches = await self._split_chain(result.chain, self.rules(), self.metadata(event), event=event)
+        batches = await self._prepare(result, self.rules(), self.metadata(event), event=event)
         result.chain[:] = batches[0] if batches else []
         if len(batches) > 1:
             event.set_extra(_EXTRA_PENDING, [result.derive(batch) for batch in batches[1:]])
@@ -139,90 +147,45 @@ class Delivery:
             char_count=lambda message: plain_char_count(message.chain),
         )
 
-    async def _mention_targets(
+    async def _prepare(
         self,
-        *,
-        event: AstrMessageEvent | None,
-        session: str | MessageSession | None,
-    ) -> dict[str, str | None]:
-        """Fetch unambiguous OneBot group member names."""
-        try:
-            routing: dict[str, Any] = {}
-            if event is not None:
-                if event.get_platform_name() != "aiocqhttp" or not event.get_group_id():
-                    return {}
-                group_id = event.get_group_id()
-                bot = event.bot
-                if event.get_self_id():
-                    routing["self_id"] = event.get_self_id()
-            else:
-                if session is None:
-                    return {}
-                target = MessageSession.from_str(session) if isinstance(session, str) else session
-                if target.message_type != MessageType.GROUP_MESSAGE:
-                    return {}
-                platform = self.context.get_platform_inst(target.platform_id)
-                if platform is None or platform.meta().name != "aiocqhttp":
-                    return {}
-                bot = platform.get_client()
-                # Isolated OneBot sessions suffix the group ID.
-                group_id = target.session_id.split("_")[-1]
-            members = await asyncio.wait_for(
-                bot.call_action("get_group_member_list", group_id=int(group_id), **routing),
-                timeout=10,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            ab_logger.warning("MsgProcessor: failed to resolve mentions, keeping text: %s", exc)
-            return {}
-
-        if not isinstance(members, list):
-            return {}
-        names: dict[str, set[str]] = {}
-        for member in members:
-            if not isinstance(member, dict) or member.get("user_id") is None:
-                continue
-            user_id = str(member["user_id"])
-            if not user_id.isdigit():
-                continue
-            for key in ("nickname", "card"):
-                name = member.get(key)
-                if isinstance(name, str) and name.strip():
-                    names.setdefault(name, set()).add(user_id)
-        return {
-            name: next(iter(ids)) if len(ids) == 1 else None
-            for name, ids in names.items()
-        }
-
-    async def _split_chain(
-        self,
-        chain: list[Any],
+        message: MessageChain,
         doc: dict[str, Any],
         meta: dict[str, Any],
         *,
         event: AstrMessageEvent | None = None,
         session: str | MessageSession | None = None,
     ) -> list[list[Any]]:
+        chain = message.chain
         if not any(rule.get("target", "outbound") == "outbound" for rule in doc["rules"]):
             return [chain.copy()]
-        batches: list[list[Any]] = [[]]
-        targets: dict[str, str | None] | None = None
-        mention_pattern: re.Pattern[str] | None = None
+        batches = [_Batch()]
         if event is not None:
             source = "llm" if event.get_result().is_llm_result() else "reply"
             context = event_context(event, self.context, source)
+            send = event.send if context.platform != "webchat" else partial(self._send, context.umo)
         else:
+            assert session is not None
             target = MessageSession.from_str(session) if isinstance(session, str) else session
             platform = self.context.get_platform_inst(target.platform_id)
             name = platform.meta().name if platform else ""
+            bot_id = ""
+            if name == "aiocqhttp":
+                # Only a single connected account is unambiguous for proactive sends.
+                client = platform.get_client() if hasattr(platform, "get_client") else None
+                clients = getattr(client, "_wsr_api_clients", None)
+                if isinstance(clients, dict) and len(clients) == 1:
+                    bot_id = str(next(iter(clients)))
+            elif name == "satori" and getattr(platform, "logins", None):
+                bot_id = str((platform.logins[0].get("user") or {}).get("id") or "")
             group = target.message_type == MessageType.GROUP_MESSAGE
             private = target.message_type == MessageType.FRIEND_MESSAGE
             session_id = target.session_id
             group_id = session_id.split("_")[-1] if name == "aiocqhttp" else session_id
+            send = partial(self._send, str(target))
             context = MessageContext(
                 source="proactive", umo=str(target), session_id=session_id,
-                platform_id=target.platform_id, platform=name,
+                platform_id=target.platform_id, platform=name, self_id=bot_id,
                 chat="group" if group else "private" if private else "other",
                 group_id=group_id if group else "", user_id=session_id if private else "",
                 timezone=str(self.context.get_config(umo=str(target)).get("timezone") or "Asia/Shanghai"),
@@ -230,37 +193,21 @@ class Delivery:
 
         context.components = _component_types(chain)
 
-        async def convert_mentions(text: str) -> list[Mention]:
-            """Fetch the member list lazily, at most once per chain."""
-            nonlocal targets, mention_pattern
-            if targets is None:
-                targets = await self._mention_targets(event=event, session=session)
-                if targets:
-                    names = "|".join(
-                        re.escape(name) for name in sorted(targets, key=len, reverse=True)
-                    )
-                    # Require a name boundary after the longest match.
-                    mention_pattern = re.compile(
-                        r"(?<![A-Za-z0-9_@])@(" + names
-                        + r")(?=$|[\s，。！？、；：,.!?;:（）()\[\]{}<>“”‘’\"'@])"
-                    )
-            if mention_pattern is None:
-                return []
-            resolved = []
-            for match in mention_pattern.finditer(text):
-                name = match.group(1)
-                user_id = targets.get(name)
-                if user_id:
-                    resolved.append(Mention(match.start(), match.end(), user_id, name))
-            return resolved
+        processing_meta = {**meta, "context": context, "budget": Budget()}
 
-        processing_meta = {
-            **meta, "mention": convert_mentions, "context": context, "budget": Budget()
-        }
+        if "Plain" not in context.components.split(","):
+            if not any(
+                step["id"] == "merge" and step.get("enabled", True)
+                for rule in doc["rules"] for step in rule.get("pipeline", [])
+            ):
+                return [chain.copy()]
+            result = await process_message_async(doc, "", meta=processing_meta)
+            if result.segments:
+                batches[0].merge = result.segments[0].merge
 
         for comp in chain:
             if not isinstance(comp, Plain) or not comp.text:
-                batches[-1].append(comp)
+                batches[-1].chain.append(comp)
                 continue
 
             result = await process_message_async(doc, comp.text, meta=processing_meta)
@@ -268,21 +215,45 @@ class Delivery:
                 continue
             for index, segment in enumerate(result.segments):
                 if index:
-                    batches.append([])
+                    batches.append(_Batch())
+                if segment.merge:
+                    batch = batches[-1]
+                    batch.merge = batch.merge.combine(segment.merge) if batch.merge else segment.merge
                 if segment.type == "image_base64":
-                    batches[-1].append(_image_from_base64(segment.text))
-                elif segment.mentions:
-                    cursor = 0
-                    for mention in segment.mentions:
-                        if mention.start > cursor:
-                            batches[-1].append(Plain(segment.text[cursor:mention.start]))
-                        batches[-1].append(At(qq=mention.user_id, name=mention.name))
-                        cursor = mention.end
-                    if cursor < len(segment.text):
-                        batches[-1].append(Plain(segment.text[cursor:]))
+                    batches[-1].chain.append(_image_from_base64(segment.text))
                 elif segment.text == comp.text:
-                    batches[-1].append(comp)
+                    batches[-1].chain.append(comp)
                 elif segment.text:
-                    batches[-1].append(Plain(segment.text))
+                    batches[-1].chain.append(Plain(segment.text))
 
-        return [batch for batch in batches if _has_content(batch)]
+        batches = [batch for batch in batches if _has_content(batch.chain)]
+        if not any(batch.merge for batch in batches):
+            return [batch.chain for batch in batches]
+
+        # Materialize temporary media before its originating event is cleaned up.
+        waiting = []
+        immediate = []
+        for batch in batches:
+            plan = batch.merge
+            if not plan:
+                immediate.append(batch.chain)
+                continue
+            if plan.mode == "forward" and context.platform not in {"aiocqhttp", "satori"}:
+                plan = replace(plan, mode="newline")
+            for index, item in enumerate(batch.chain):
+                if isinstance(item, (Image, Record)) and str(item.file).startswith("file://"):
+                    try:
+                        batch.chain[index] = type(item).fromBase64(await item.convert_to_base64())
+                    except Exception:
+                        ab_logger.warning("MsgProcessor: could not retain local media, sending immediately")
+                        immediate.append(batch.chain)
+                        break
+            else:
+                waiting.append((plan, message.derive(batch.chain)))
+
+        # Commit only after every asynchronous preparation step has finished.
+        if not self.active:
+            return [batch.chain for batch in batches]
+        for plan, prepared in waiting:
+            self._merges.add(context.umo, context.self_id, plan, prepared, send)
+        return immediate

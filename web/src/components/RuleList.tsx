@@ -7,12 +7,8 @@ import { actionName } from "../catalog"
 import { Dialog, IconButton, Switch } from "./Controls"
 
 const exampleDescriptions: Record<string, string> = {
-  clean_reply: "去掉「回复」前缀和多余空行，跳过代码块",
-  block_placeholder: "遇到未替换的占位文字时停止发送",
   split_group: "超过 300 字先按段落拆分，再按字数拆分",
-  tag_notice: "在主动消息开头加上通知和时间",
-  inject_time: "把当前日期、时间和星期写入系统提示词",
-  group_context: "用昵称和 ID 包装用户消息",
+  merge_notice: "3 秒内的通知换行拼接，遇到 [结束] 立即发送",
   daily_context: "每天首次请求附加一条临时提醒",
   rewrite_request: "去掉 /简短 前缀并要求模型简短回答",
 }

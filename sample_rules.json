@@ -2,42 +2,6 @@
   "schema_version": 7,
   "rules": [
     {
-      "id": "clean_reply",
-      "name": "清理模型回复",
-      "target": "outbound",
-      "enabled": false,
-      "priority": 80,
-      "conditions": {
-        "mode": "all",
-        "items": [
-          { "field": "source", "op": "equals", "value": "llm" },
-          { "field": "text", "op": "contains", "value": "```", "negate": true }
-        ]
-      },
-      "pipeline": [
-        { "id": "replace", "label": "s1", "config": { "from": "^(?:回复|答复|回答)[：:]\\s*", "to": "", "regex": true } },
-        { "id": "trim", "label": "s2", "config": { "mode": "lines" } },
-        { "id": "trim", "label": "s3", "config": { "mode": "both" } }
-      ]
-    },
-    {
-      "id": "block_placeholder",
-      "name": "拦截未填内容",
-      "target": "outbound",
-      "enabled": false,
-      "priority": 70,
-      "conditions": {
-        "mode": "any",
-        "items": [
-          { "field": "text", "op": "contains", "value": "【待填】" },
-          { "field": "text", "op": "contains", "value": "[待补充]" }
-        ]
-      },
-      "pipeline": [
-        { "id": "block", "label": "s1", "config": {} }
-      ]
-    },
-    {
       "id": "split_group",
       "name": "群聊长消息分段",
       "target": "outbound",
@@ -57,39 +21,16 @@
       ]
     },
     {
-      "id": "tag_notice",
-      "name": "主动通知加前缀",
+      "id": "merge_notice",
+      "name": "合并主动通知",
       "target": "outbound",
       "enabled": false,
-      "priority": 20,
+      "priority": 10,
       "conditions": { "mode": "all", "items": [{ "field": "source", "op": "equals", "value": "proactive" }] },
       "pipeline": [
-        { "id": "template", "label": "s1", "config": { "template": "【通知 · {{time}}】\n{{text}}" } }
-      ]
-    },
-    {
-      "id": "inject_time",
-      "name": "注入当前时间",
-      "target": "llm_request",
-      "enabled": false,
-      "priority": 80,
-      "pipeline": [
-        { "id": "inject", "label": "s1", "config": {
-          "position": "system_end", "schedule": "always", "template": "当前时间为 {{datetime}}，{{weekday}}。"
-        } }
-      ]
-    },
-    {
-      "id": "group_context",
-      "name": "补充群聊发言人",
-      "target": "llm_request",
-      "enabled": false,
-      "priority": 60,
-      "conditions": { "mode": "all", "items": [{ "field": "chat", "op": "equals", "value": "group" }] },
-      "pipeline": [
-        { "id": "inject", "label": "s1", "config": {
-          "position": "message_replace", "schedule": "always",
-          "template": "<msg user=\"{{user}}\" id=\"{{id}}\">{{content}}</msg>"
+        { "id": "merge", "label": "s1", "config": {
+          "mode": "newline", "seconds": 3,
+          "end_conditions": { "mode": "all", "items": [{ "field": "text", "op": "contains", "value": "[结束]" }] }
         } }
       ]
     },

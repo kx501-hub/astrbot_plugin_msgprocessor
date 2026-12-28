@@ -152,7 +152,7 @@ function Workspace({ initial, reload }: { initial: RulesDocument; reload: () => 
     <header className="app-header">
       <div className="brand">
         <span className="mark"><Workflow size={20} /></span>
-        <h1>消息规则</h1><span className="wordmark">MsgProcessor</span>
+        <h1>消息规则</h1>
       </div>
       <div className="toolbar">
         <span className={`save-state ${dirty ? "dirty" : ""}`}>

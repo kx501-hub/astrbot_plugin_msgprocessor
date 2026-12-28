@@ -14,10 +14,10 @@ from .modules import BUILTIN_MODULES, TEXT_MODULES
 
 SCHEMA_VERSION = 7
 POSITIONS = {"system_start", "system_end", "message_start", "message_end", "message_replace"}
-EXTERNAL = {"translate_llm", "review_llm", "render_image", "mention"}
+EXTERNAL = {"translate_llm", "review_llm", "render_image"}
 SCOPES = {"locate", "whole"}
 REQUEST = TEXT_MODULES | SCOPES | {"inject", "noop", "halt"}
-OUTBOUND = set(BUILTIN_MODULES) | EXTERNAL | SCOPES | {"translate_stub"}
+OUTBOUND = set(BUILTIN_MODULES) | EXTERNAL | SCOPES | {"translate_stub", "merge"}
 GUARDS = {
     "regex_search", "regex_match", "date_before_at", "date_after_at",
     "date_within_days", "date_outside_days",
@@ -204,6 +204,18 @@ def _validate_action(mid: str, cfg: dict[str, Any]) -> None:
             _integer(cfg.get("size", 500), "每段字数", 1)
         if mode == "regex":
             _regex(cfg.get("pattern"))
+    elif mid == "merge":
+        _choice(cfg.get("mode", "newline"), {"newline", "concat", "forward"}, "合并方式")
+        if cfg.get("mode", "newline") == "newline":
+            if _integer(cfg.get("blank_lines", 0), "间隔空行数") > 100:
+                raise ValueError("间隔空行数不能超过 100")
+        if not 0.1 <= _number(cfg.get("seconds", 3), "等待秒数") <= 300:
+            raise ValueError("等待时间应在 0.1 到 300 秒之间")
+        if "end_conditions" in cfg:
+            try:
+                validate_conditions(cfg["end_conditions"], "outbound")
+            except ValueError as exc:
+                raise ValueError(f"结束合并条件 · {exc}") from exc
     elif mid == "marker":
         _text(cfg.get("literal"), "标记")
         _choice(cfg.get("action", "split"), {"split", "block", "delete", "replace"}, "标记动作")

@@ -187,7 +187,6 @@ details[open] > summary .chevron, [aria-expanded="true"] > .chevron { transform:
 .dialog-title, .dialog-footer, .bench-head, .results-head, .condition-add { display: flex; align-items: center; }
 .brand, .toolbar { gap: 10px; }
 .mark { width: 32px; height: 32px; display: grid; place-items: center; background: #315cd3; color: #fff; border-radius: 9px; }
-.wordmark { font-size: 13px; color: var(--soft); margin-left: 1px; }
 .history { padding-right: 11px; border-right: 1px solid var(--line); gap: 1px; }
 .save-state { font-size: 12px; gap: 5px; margin-right: 5px; color: var(--muted); }
 .save-state.dirty { color: var(--gold); }
@@ -391,6 +390,9 @@ details[open] > summary .chevron, [aria-expanded="true"] > .chevron { transform:
 .card-footer > div { margin-left: auto; }
 .card-footer > button { margin-left: -5px; }
 .action-conditions { container: conditions / inline-size; margin: 8px 0 6px; padding: 12px 13px; border: 1px solid var(--line); border-radius: 9px; background: var(--tint); }
+.merge-end { margin: 0; }
+.merge-end > strong { display: block; font-size: 13px; margin-bottom: 8px; }
+.merge-end > small { display: block; margin-top: 8px; }
 .action-conditions .condition-join { background: var(--tint); }
 .variable-picker { font-size: 12px; color: var(--accent); margin-top: 7px; }
 .variable-list { margin: 8px 0; gap: 6px; }
@@ -550,7 +552,6 @@ dialog::backdrop, .scrim { background: #12244055; }
   .sidebar { width: 229px; }
   .sidebar-head { padding-inline: 11px; }
   .rule-list { padding-inline: 7px; }
-  .wordmark { display: none; }
   .app-header { padding-inline: 14px; height: 56px; }
   .toolbar { gap: 7px; }
 }

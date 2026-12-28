@@ -4,7 +4,7 @@ import {
   TriangleAlert, X,
 } from "lucide-react"
 import { errorMessage, processMessage, standalone } from "../api"
-import { actionName } from "../catalog"
+import { actionName, mergeLabel } from "../catalog"
 import { chats, components, sources, titleOf } from "../types"
 import type { Preview, Rule, RulesDocument, Target } from "../types"
 import { Field, IconButton, Select } from "./Controls"
@@ -43,8 +43,12 @@ function Results({ result, rules, select }: {
       {request.parts.map((part, i) => <TextResult key={i} text={part.text}
         title={`附加内容 ${i + 1}${part.ephemeral ? " · 仅本轮" : ""}`} />)}
     </> : result.dropped ? <p className="hint">当前文本不会发送。</p>
-      : result.segments.map((segment, i) => <TextResult key={i} text={segment.text}
-        title={result.segments.length > 1 ? `第 ${i + 1} 段` : "发送内容"} />)}
+      : result.segments.map(({ text, type, merge }, i) => {
+        const label = result.segments.length > 1 ? `第 ${i + 1} 段` : "发送内容"
+        const timing = merge?.finish ? "结束合并，立即发送" : `最多等待 ${merge?.seconds} 秒`
+        return <TextResult key={i} text={type === "components" ? "保留原消息组件" : text}
+          title={merge ? `${label} · ${mergeLabel(merge.mode, merge.blank_lines)} · ${timing}` : label} />
+      })}
     <div className="results-head trace-title"><h3>执行过程</h3><small>命中 {matched.size} 条规则</small></div>
     {!result.effects.length && <p className="hint">当前范围内没有可运行的规则。</p>}
     <ol className="trace">
@@ -66,9 +70,9 @@ function Results({ result, rules, select }: {
   </div>
 }
 
-function ExampleContext({ ctx, update, incoming, setIncoming, target, now, setNow }: {
+function ExampleContext({ ctx, update, incoming, setIncoming, target, now, setNow, hasText }: {
   ctx: Context; update: (name: string, value: string) => void; incoming: string; setIncoming: (v: string) => void
-  target: Target; now: string; setNow: (v: string) => void
+  target: Target; now: string; setNow: (v: string) => void; hasText: boolean
 }) {
   const inputs = {
     user_id: "用户 ID", user_nickname: "用户昵称", group_id: "群 ID", session_id: "会话 ID", platform: "平台",
@@ -93,7 +97,7 @@ function ExampleContext({ ctx, update, incoming, setIncoming, target, now, setNo
         <div className="choice-list">
           {Object.entries(components).map(([id, name]) => {
             const list = (ctx.components ?? "").split(",").filter(Boolean)
-            return <button type="button" className="chip" key={id} aria-pressed={list.includes(id) || (target === "outbound" && id === "Plain")}
+            return <button type="button" className="chip" key={id} aria-pressed={target === "outbound" && id === "Plain" ? hasText : list.includes(id)}
               disabled={target === "outbound" && id === "Plain"} onClick={() => update("components", (list.includes(id) ? list.filter(item => item !== id) : [...list, id]).join(","))}>
               {name}
             </button>
@@ -136,8 +140,8 @@ export default function TestBench({ doc, selected, target, close, select, open }
   }, [doc, scope, selected?.id, target, message, incoming, system, contexts, now])
   const run = async () => {
     if (busy || (current && !selected) || (!current && !enabledCount)) return
-    if (!request && !message) {
-      setError("请填写一段待发送文本。纯图片消息会直接保留。")
+    if (!request && !message && !contexts.components?.split(",").some(c => c && c !== "Plain")) {
+      setError("请填写待发送文本，或在模拟会话中选择图片等组件。")
       return
     }
     const runId = ++serial.current
@@ -146,8 +150,11 @@ export default function TestBench({ doc, selected, target, close, select, open }
     try {
       const context: Context = { ...contexts, group_id: contexts.chat === "group" ? (contexts.group_id ?? "") : "",
         incoming: incoming || (request ? message : ""), source: request ? "request" : contexts.source }
-      if (!request || message) {
+      if (message) {
         context.components = [...new Set(["Plain", ...(contexts.components ?? "").split(",").filter(Boolean)])].join(",")
+      }
+      if (!request && !message) {
+        context.components = (contexts.components ?? "").split(",").filter(c => c !== "Plain").join(",")
       }
       const response = await processMessage({
         message, target, context, rules: doc, rule_ids: current && selected ? [selected.id] : undefined,
@@ -187,7 +194,7 @@ export default function TestBench({ doc, selected, target, close, select, open }
       </Field>
       {request && <Field label="系统提示词"><textarea rows={3} placeholder="可选"
         value={system} onChange={e => setSystem(e.target.value)} /></Field>}
-      <ExampleContext ctx={contexts} update={(id, v) => setContexts({ ...contexts, [id]: v })}
+      <ExampleContext ctx={contexts} hasText={!!message} update={(id, v) => setContexts({ ...contexts, [id]: v })}
         incoming={incoming} setIncoming={setIncoming} target={target} now={now} setNow={setNow} />
       <button className="btn primary run" disabled={standalone || busy || (current ? !selected : !enabledCount)}
         onClick={run}><Play size={15} />{busy ? "运行中…" : "运行预览"}</button>

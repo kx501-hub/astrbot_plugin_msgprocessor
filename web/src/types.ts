@@ -51,7 +51,11 @@ export interface RulesDocument {
 export interface Preview {
   unchanged: boolean
   dropped: boolean
-  segments: { type: string; text: string }[]
+  segments: {
+    type: string
+    text: string
+    merge?: { mode: keyof typeof mergeModes; seconds: number; finish: boolean; blank_lines: number }
+  }[]
   effects: { kind: string; rule_id: string; detail: string; step?: string }[]
   request?: {
     prompt: string
@@ -77,6 +81,7 @@ export const trimModes = {
   lines: "连续空行合并为一行", spaces: "连续空格合并为一个",
 }
 export const splitModes = { paragraph: "按空行", line: "按换行", length: "按字数", regex: "按正则表达式" }
+export const mergeModes = { newline: "换行拼接", concat: "首尾直连", forward: "合并转发" }
 export const markerModes = { split: "按标记分段", block: "拦截消息段", delete: "清空当前范围", replace: "替换当前范围" }
 export const scopeIds = ["locate", "whole"]
 
@@ -122,6 +127,7 @@ export function newStep(id: string): Step {
     inject: { position: "system_end", schedule: "always", template: "" },
     replace: { from: "", to: "" }, delete: { from: "" }, template: { template: "{{text}}" },
     prepend: { prefix: "" }, append: { text: "" }, trim: { mode: "both" },
+    merge: { mode: "newline", seconds: 3, blank_lines: 0 },
     marker: { literal: "---", action: "split" }, split: { mode: "paragraph" },
     locate: { matcher: { type: "simple", op: "contains", value: "" }, region: { kind: "match" } },
     guard: { op: "length_gt", value: 200, when_true: "pass", when_false: "halt" },

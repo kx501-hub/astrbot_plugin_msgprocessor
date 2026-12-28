@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .rules import SCHEMA_VERSION, injection_conditions, validate_rule, validate_rules
+from .rules import SCHEMA_VERSION, SCOPES, injection_conditions, validate_rule, validate_rules
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +22,25 @@ def load_rules_from_path(path: Path | str) -> dict[str, Any]:
         raise ValueError("规则文件版本无法识别，请更新插件后再打开")
     validate_structure(doc)
     for rule in doc["rules"]:
+        pipeline = rule.get("pipeline", [])
+        if any(step["id"] == "mention" for step in pipeline):
+            # Keep implicit labels and jump destinations stable across removal.
+            targets = {
+                step.get("config", {}).get(key)
+                for step in pipeline if step["id"] == "guard"
+                for key in ("when_true_goto", "when_false_goto")
+                if isinstance(step.get("config", {}).get(key), str)
+            }
+            retained = []
+            for index, step in enumerate(pipeline, 1):
+                step["label"] = step.get("label") or f"s{index}"
+                if step["id"] != "mention":
+                    retained.append(step)
+                elif step["label"] in targets:
+                    retained.append({"id": "noop", "label": step["label"], "config": {}})
+            if all(step["id"] in SCOPES for step in retained):
+                rule["enabled"] = False
+            rule["pipeline"] = retained
         for step in rule.get("pipeline", []):
             if step.get("id") != "inject":
                 continue

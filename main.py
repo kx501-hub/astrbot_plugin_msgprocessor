@@ -81,8 +81,8 @@ class MsgProcessorStar(Star):
             api for api in self.context.registered_web_apis
             if getattr(api[1], "__self__", None) is not self._page_api
         ]
+        await self._delivery.close()
         ab_logger.info("MsgProcessor stopped")
-        self._delivery.close()
 
     async def _llm_generate_text(
         self,

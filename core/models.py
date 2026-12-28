@@ -2,7 +2,7 @@
 """领域模型：区间、命中、流水线上下文。"""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 
@@ -49,50 +49,43 @@ class ModuleResult:
 
 
 @dataclass(frozen=True)
-class Mention:
-    """A verified platform target bound to a range in a plain message."""
+class MergePlan:
+    """One matching action, with its decision for this particular message."""
 
-    start: int
-    end: int
-    user_id: str
-    name: str
+    rule_id: str
+    label: str
+    mode: str
+    seconds: float
+    finish: bool
+    blank_lines: int = 0
 
-    def shift(self, offset: int) -> Mention:
-        return Mention(self.start + offset, self.end + offset, self.user_id, self.name)
+    def combine(self, other: MergePlan) -> MergePlan:
+        """Use the first matching action across fragments of a single delivery."""
+        if (self.rule_id, self.label) == (other.rule_id, other.label) and other.finish:
+            return other
+        return self
+
+    def before_last(self) -> MergePlan:
+        """Only the last piece of a split message can end its batch."""
+        return replace(self, finish=False) if self.finish else self
 
 
 @dataclass(frozen=True)
 class ProcessSegment:
-    """One outgoing batch with optional native mentions."""
+    """One outgoing segment with optional deferred delivery."""
 
     text: str
     type: str = "plain"
-    mentions: tuple[Mention, ...] = ()
+    merge: MergePlan | None = None
 
     def slice(self, start: int, end: int) -> ProcessSegment:
-        return ProcessSegment(
-            self.text[start:end],
-            mentions=tuple(m.shift(-start) for m in self.mentions if start <= m.start and m.end <= end),
-        )
+        plan = self.merge
+        if plan and end < len(self.text):
+            plan = plan.before_last()
+        return ProcessSegment(self.text[start:end], merge=plan)
 
     def rewrite(self, text: str) -> ProcessSegment:
-        """Keep mentions only in unchanged ranges after a text operation."""
-        if text == self.text:
-            return self
-        if not self.mentions:
-            return ProcessSegment(text)
-        start = 0
-        shorter = min(len(text), len(self.text))
-        while start < shorter and text[start] == self.text[start]:
-            start += 1
-        end = 0
-        while end < shorter - start and text[-end - 1] == self.text[-end - 1]:
-            end += 1
-        delta = len(text) - len(self.text)
-        return ProcessSegment(text, mentions=tuple(
-            m if m.end <= start else m.shift(delta) for m in self.mentions
-            if m.end <= start or m.start >= len(self.text) - end
-        ))
+        return replace(self, text=text)
 
 
 @dataclass(frozen=True)
@@ -114,7 +107,10 @@ class ProcessResult:
 
     @property
     def unchanged(self) -> bool:
-        return not self.dropped and self.segments == [ProcessSegment(self.input)]
+        if self.dropped or len(self.segments) != 1:
+            return False
+        segment = self.segments[0]
+        return segment.merge is None and segment.type in {"plain", "components"} and segment.text == self.input
 
     def to_legacy_output(self) -> str | list[str] | None:
         if self.dropped:
@@ -130,7 +126,16 @@ class ProcessResult:
         return {
             "schema_version": 1,
             "input": self.input,
-            "segments": [{"type": s.type, "text": s.text} for s in self.segments],
+            "segments": [
+                {
+                    "type": s.type, "text": s.text,
+                    **({"merge": {
+                        "mode": s.merge.mode, "seconds": s.merge.seconds, "finish": s.merge.finish,
+                        "blank_lines": s.merge.blank_lines,
+                    }} if s.merge else {}),
+                }
+                for s in self.segments
+            ],
             "effects": [
                 {"kind": e.kind, "rule_id": e.rule_id, "detail": e.detail, "step": e.step} for e in self.effects
             ],
